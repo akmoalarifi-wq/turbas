@@ -1,0 +1,121 @@
+"""Business rules shared by routers: tiers, points, ratings, partner views, chat masking."""
+import math
+import re
+from datetime import timedelta
+
+from sqlalchemy import case, func, select
+from sqlalchemy.orm import Session
+
+from .config import get_settings
+from .models import (
+    Area, Car, Order, Partner, PointsEntry, Review, Reward, VehicleBrand, VehicleModel, WarrantyReview, utcnow,
+)
+
+# ---------- tiers & points ----------
+
+def annual_spend(db: Session, user_id: int, exclude_order_id: int | None = None) -> float:
+    since = utcnow() - timedelta(days=365)
+    q = select(func.coalesce(func.sum(Order.total), 0)).where(
+        Order.user_id == user_id, Order.status == "delivered", Order.payment_status == "paid",
+        Order.delivered_at >= since,
+    )
+    if exclude_order_id:
+        q = q.where(Order.id != exclude_order_id)
+    return float(db.scalar(q) or 0)
+
+
+def tier_for(spend: float) -> dict:
+    s = get_settings()
+    if spend >= s.tier_platinum_min:
+        return {"tier": "platinum", "name": "بلاتيني", "bonus": s.tier_platinum_bonus, "next_at": None}
+    if spend >= s.tier_silver_min:
+        return {"tier": "silver", "name": "فضي", "bonus": s.tier_silver_bonus, "next_at": s.tier_platinum_min}
+    return {"tier": "normal", "name": "عادي", "bonus": 0.0, "next_at": s.tier_silver_min}
+
+
+def points_balance(db: Session, user_id: int) -> int:
+    return int(db.scalar(select(func.coalesce(func.sum(PointsEntry.points), 0)).where(
+        PointsEntry.user_id == user_id)) or 0)
+
+
+def award_points_if_due(db: Session, order: Order) -> int:
+    """Points are earned only when the order is delivered AND paid, once."""
+    if order.points_awarded or order.status != "delivered" or order.payment_status != "paid":
+        return 0
+    order.points_awarded = True
+    base = math.floor(order.total / get_settings().sar_per_point)
+    if base <= 0:
+        return 0
+    bonus = tier_for(annual_spend(db, order.user_id, exclude_order_id=order.id))["bonus"]
+    pts = math.floor(base * (1 + bonus) + 1e-9)
+    db.add(PointsEntry(user_id=order.user_id, points=pts, reason="طلب مكتمل", order_id=order.id))
+    return pts
+
+
+def reward_for(db: Session, service_def_id: int, brand_id: int) -> Reward | None:
+    """Brand-specific reward price first, then the default one."""
+    r = db.scalar(select(Reward).where(Reward.service_def_id == service_def_id, Reward.brand_id == brand_id,
+                                       Reward.active.is_(True)))
+    return r or db.scalar(select(Reward).where(Reward.service_def_id == service_def_id,
+                                               Reward.brand_id.is_(None), Reward.active.is_(True)))
+
+
+# ---------- ratings & the partner card customers see ----------
+
+def partner_ratings(db: Session, partner_ids: list[int]) -> dict[int, dict]:
+    out = {pid: {"app_rating": None, "reviews": 0, "warranty_honored_pct": None} for pid in partner_ids}
+    if not partner_ids:
+        return out
+    rows = db.execute(select(
+        Review.partner_id, func.count(),
+        func.avg((Review.dealing + Review.quality + Review.timeliness) / 3.0),
+    ).where(Review.partner_id.in_(partner_ids)).group_by(Review.partner_id)).all()
+    for pid, n, avg in rows:
+        out[pid]["reviews"] = n
+        out[pid]["app_rating"] = round(float(avg), 2) if avg is not None else None
+    wrows = db.execute(select(
+        WarrantyReview.partner_id, func.count(),
+        func.sum(case((WarrantyReview.honored.is_(True), 1), else_=0)),
+    ).where(WarrantyReview.partner_id.in_(partner_ids), WarrantyReview.needed_warranty.is_(True))
+        .group_by(WarrantyReview.partner_id)).all()
+    for pid, n, honored in wrows:
+        if n:
+            out[pid]["warranty_honored_pct"] = round(100 * float(honored or 0) / n)
+    return out
+
+
+def public_partner(p: Partner, area_names: dict[int, str], ratings: dict) -> dict:
+    """What a customer may see. Never the legal name or phone."""
+    r = ratings.get(p.id, {})
+    return {
+        "code": p.code, "kind": p.kind, "area": area_names.get(p.area_id, ""),
+        "google_rating": p.google_rating, "app_rating": r.get("app_rating"),
+        "reviews": r.get("reviews", 0), "warranty_honored_pct": r.get("warranty_honored_pct"),
+    }
+
+
+def area_names(db: Session) -> dict[int, str]:
+    return {a.id: a.name for a in db.scalars(select(Area))}
+
+
+def commission_for(kind: str) -> float:
+    s = get_settings()
+    return s.commission_workshop if kind == "workshop" else s.commission_shop
+
+
+def car_summary(db: Session, car: Car) -> str:
+    b = db.get(VehicleBrand, car.brand_id)
+    m = db.get(VehicleModel, car.model_id)
+    return f"{b.name_ar if b else ''} {m.name_ar if m else ''} {car.year} · {car.cylinders} سلندر"
+
+
+# ---------- chat ----------
+_PHONE_RE = re.compile(r"(?:\+|00)?\s*(?:966|0)?\s*5(?:[\s\-]?\d){8}")
+_LINK_RE = re.compile(r"(?:https?://|wa\.me/|www\.)\S+", re.I)
+
+
+def mask_contacts(text: str) -> str:
+    """Hide phone numbers and links so customers and partners don't take the deal off the app."""
+    text = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    text = _PHONE_RE.sub("[رقم محجوب]", text)
+    return _LINK_RE.sub("[رابط محجوب]", text)

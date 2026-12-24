@@ -1,0 +1,41 @@
+import os
+
+os.environ["TERBAS_ENV"] = "test"
+os.environ["TERBAS_DATABASE_URL"] = "sqlite://"
+os.environ["TERBAS_SMS_PROVIDER"] = "console"
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
+
+from app import db as dbmod  # noqa: E402
+from app.db import Base  # noqa: E402
+from app.sms import ConsoleSms  # noqa: E402
+
+
+@pytest.fixture()
+def client():
+    engine = dbmod.init_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    from app.seed import make_admin, seed_catalog, seed_demo
+    with Session(engine) as s:
+        seed_catalog(s)
+        seed_demo(s)
+        make_admin(s, "0555555555")
+    ConsoleSms.outbox.clear()
+    from app.main import create_app
+    with TestClient(create_app()) as c:
+        yield c
+    Base.metadata.drop_all(engine)
+
+
+def last_code() -> str:
+    return ConsoleSms.outbox[-1][1].split(":")[1].split()[0]
+
+
+def login(c, phone, role="customer", name="عبدالرحمن"):
+    r = c.post("/api/v1/auth/otp/request", json={"phone": phone, "role": role})
+    assert r.status_code == 200, r.text
+    r = c.post("/api/v1/auth/otp/verify", json={"phone": phone, "role": role, "code": last_code(), "name": name})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['token']}"}

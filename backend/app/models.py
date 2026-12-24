@@ -1,0 +1,315 @@
+"""Database tables for Terbas v2."""
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from .db import Base
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# ---------- partner kinds / main sections ----------
+PARTNER_KINDS = ("workshop", "parts", "tires", "batteries", "oils")
+PRODUCT_KINDS = ("parts", "tires", "batteries", "oils")
+DELIVERY_OPTIONS = ("pickup", "to_workshop", "to_customer")
+PAYMENT_METHODS = ("cash", "apple_pay", "tamara", "tabby")
+
+
+class Area(Base):
+    """Industrial area (صناعية) a customer picks first."""
+    __tablename__ = "areas"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+# ---------- people ----------
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone: Mapped[str | None] = mapped_column(String(16), unique=True, index=True)  # +9665XXXXXXXX, NULL after deletion
+    name: Mapped[str] = mapped_column(String(80), default="")
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    cars: Mapped[list["Car"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+
+
+class Partner(Base):
+    """Workshop or shop. legal_name and phone are NEVER sent to customers."""
+    __tablename__ = "partners"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    code: Mapped[str] = mapped_column(String(16), unique=True)  # e.g. WR-1001, shown to customers
+    legal_name: Mapped[str] = mapped_column(String(120))
+    phone: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    area_id: Mapped[int] = mapped_column(ForeignKey("areas.id"))
+    map_url: Mapped[str] = mapped_column(String(300), default="")  # shown only after the partner confirms an order
+    google_rating: Mapped[float | None] = mapped_column(Float, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    __table_args__ = (CheckConstraint(f"kind IN {PARTNER_KINDS}", name="partner_kind"),)
+
+
+# ---------- vehicles ----------
+class VehicleBrand(Base):
+    __tablename__ = "vehicle_brands"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name_ar: Mapped[str] = mapped_column(String(60), unique=True)
+    name_en: Mapped[str] = mapped_column(String(60))
+    sort: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class VehicleModel(Base):
+    __tablename__ = "vehicle_models"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    brand_id: Mapped[int] = mapped_column(ForeignKey("vehicle_brands.id"), index=True)
+    name_ar: Mapped[str] = mapped_column(String(60))
+    name_en: Mapped[str] = mapped_column(String(60))
+
+
+class VehicleGeneration(Base):
+    __tablename__ = "vehicle_generations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    model_id: Mapped[int] = mapped_column(ForeignKey("vehicle_models.id"), index=True)
+    year_from: Mapped[int] = mapped_column(Integer)
+    year_to: Mapped[int] = mapped_column(Integer)
+
+
+class Car(Base):
+    __tablename__ = "cars"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    brand_id: Mapped[int] = mapped_column(ForeignKey("vehicle_brands.id"))
+    model_id: Mapped[int] = mapped_column(ForeignKey("vehicle_models.id"))
+    generation_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_generations.id"), nullable=True)
+    year: Mapped[int] = mapped_column(Integer)
+    cylinders: Mapped[int] = mapped_column(Integer)
+    fuel: Mapped[str] = mapped_column(String(16))  # petrol | diesel | hybrid | electric
+    color: Mapped[str] = mapped_column(String(30), default="")
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    user: Mapped[User] = relationship(back_populates="cars")
+
+
+# ---------- catalog ----------
+class Category(Base):
+    __tablename__ = "categories"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id"), nullable=True)
+    slug: Mapped[str] = mapped_column(String(40), unique=True)
+    name: Mapped[str] = mapped_column(String(60))
+    icon: Mapped[str] = mapped_column(String(8), default="")
+    sort: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class ServiceDef(Base):
+    __tablename__ = "service_defs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"), index=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    includes: Mapped[str] = mapped_column(Text, default="")
+    excludes: Mapped[str] = mapped_column(Text, default="")
+
+
+class Offer(Base):
+    """A workshop's price for one service."""
+    __tablename__ = "offers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    service_def_id: Mapped[int] = mapped_column(ForeignKey("service_defs.id"), index=True)
+    price: Mapped[float] = mapped_column(Float)  # labor price, SAR
+    duration_days: Mapped[float] = mapped_column(Float, default=1)
+    warranty_days: Mapped[int] = mapped_column(Integer, default=30)
+    includes: Mapped[str] = mapped_column(Text, default="")
+    excludes: Mapped[str] = mapped_column(Text, default="")
+    # optional fit filters (NULL = fits all)
+    fits_brand_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_brands.id"), nullable=True)
+    fits_cylinders: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fits_fuel: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    __table_args__ = (CheckConstraint("price >= 0", name="offer_price_nonneg"),)
+
+
+class Product(Base):
+    __tablename__ = "products"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    brand: Mapped[str] = mapped_column(String(60), default="")
+    grade: Mapped[str] = mapped_column(String(30), default="")  # أصلي / درجة أولى / تجاري
+    part_number: Mapped[str] = mapped_column(String(60), default="")
+    price: Mapped[float] = mapped_column(Float)
+    warranty_days: Mapped[int] = mapped_column(Integer, default=0)
+    # tires
+    tire_width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tire_aspect: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tire_rim: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # batteries
+    battery_ah: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # oils
+    viscosity: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    volume_l: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # fit (NULL = universal)
+    fits_brand_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_brands.id"), nullable=True)
+    fits_model_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_models.id"), nullable=True)
+    fits_generation_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_generations.id"), nullable=True)
+    stock: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    __table_args__ = (
+        CheckConstraint(f"kind IN {PRODUCT_KINDS}", name="product_kind"),
+        CheckConstraint("price >= 0", name="product_price_nonneg"),
+    )
+
+
+class Promotion(Base):
+    """Home-screen offers box."""
+    __tablename__ = "promotions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(120))
+    body: Mapped[str] = mapped_column(Text, default="")
+    offer_id: Mapped[int | None] = mapped_column(ForeignKey("offers.id"), nullable=True)
+    product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), nullable=True)
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+# ---------- orders ----------
+ORDER_STATUSES = ("pending_confirm", "confirmed", "in_progress", "delivered", "cancelled")
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    car_id: Mapped[int | None] = mapped_column(ForeignKey("cars.id"), nullable=True)
+    car_summary: Mapped[str] = mapped_column(String(120), default="")  # kept after a car/account is deleted
+    offer_id: Mapped[int | None] = mapped_column(ForeignKey("offers.id"), nullable=True)
+    product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), nullable=True)
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    title: Mapped[str] = mapped_column(String(120))
+    labor_price: Mapped[float] = mapped_column(Float, default=0)
+    parts_price: Mapped[float] = mapped_column(Float, default=0)
+    delivery_option: Mapped[str] = mapped_column(String(16), default="pickup")
+    delivery_fee: Mapped[float] = mapped_column(Float, default=0)
+    points_discount: Mapped[float] = mapped_column(Float, default=0)  # labor covered by points
+    total: Mapped[float] = mapped_column(Float, default=0)  # what the customer pays
+    commission_rate: Mapped[float] = mapped_column(Float, default=0)
+    warranty_days: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="pending_confirm", index=True)
+    payment_method: Mapped[str] = mapped_column(String(16), default="cash")
+    payment_status: Mapped[str] = mapped_column(String(16), default="unpaid")  # unpaid | paid | refunded
+    cancel_reason: Mapped[str] = mapped_column(String(200), default="")
+    cancelled_by: Mapped[str] = mapped_column(String(10), default="")
+    appointment_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    points_awarded: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class Message(Base):
+    __tablename__ = "messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    sender_role: Mapped[str] = mapped_column(String(10))  # customer | partner | admin
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Review(Base):
+    """Multi-axis review, allowed after the order is delivered and paid."""
+    __tablename__ = "reviews"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), unique=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    dealing: Mapped[int] = mapped_column(Integer)
+    quality: Mapped[int] = mapped_column(Integer)
+    timeliness: Mapped[int] = mapped_column(Integer)
+    comment: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class WarrantyReview(Base):
+    """Asked after the warranty period ends: did the workshop honor it?"""
+    __tablename__ = "warranty_reviews"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), unique=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    needed_warranty: Mapped[bool] = mapped_column(Boolean)
+    honored: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    comment: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# ---------- loyalty ----------
+class PointsEntry(Base):
+    __tablename__ = "points_ledger"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    points: Mapped[int] = mapped_column(Integer)  # + earn, - spend
+    reason: Mapped[str] = mapped_column(String(60))
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Reward(Base):
+    """A labor-only service redeemable with points. brand_id NULL = default price for all brands."""
+    __tablename__ = "rewards"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    service_def_id: Mapped[int] = mapped_column(ForeignKey("service_defs.id"))
+    brand_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_brands.id"), nullable=True)
+    points_cost: Mapped[int] = mapped_column(Integer)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    __table_args__ = (UniqueConstraint("service_def_id", "brand_id", name="reward_service_brand"),)
+
+
+class Redemption(Base):
+    __tablename__ = "redemptions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    reward_id: Mapped[int] = mapped_column(ForeignKey("rewards.id"))
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), unique=True)
+    points: Mapped[int] = mapped_column(Integer)
+    platform_payout: Mapped[float] = mapped_column(Float)  # what Terbas pays the workshop
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# ---------- auth ----------
+class OtpChallenge(Base):
+    __tablename__ = "otp_challenges"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone: Mapped[str] = mapped_column(String(16), index=True)
+    purpose: Mapped[str] = mapped_column(String(10))  # customer | partner | admin
+    code_hash: Mapped[str] = mapped_column(String(64))
+    ip: Mapped[str] = mapped_column(String(45), default="", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    role: Mapped[str] = mapped_column(String(10))
+    subject_id: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

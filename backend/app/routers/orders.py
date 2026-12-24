@@ -1,0 +1,313 @@
+"""Orders, in-app chat and reviews. Every route checks that the caller owns the order."""
+import math
+from datetime import datetime, timedelta
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ..config import get_settings
+from ..db import get_db
+from ..models import (
+    Car, Message, Offer, Order, Partner, PointsEntry, Product, Redemption, Review, ServiceDef, User,
+    WarrantyReview, utcnow,
+)
+from ..security import Principal, current_principal, require_customer, require_partner
+from ..services import (
+    award_points_if_due, car_summary, commission_for, mask_contacts, points_balance, reward_for,
+)
+
+router = APIRouter(prefix="/orders", tags=["orders"])
+
+
+class OrderIn(BaseModel):
+    offer_id: int | None = None
+    product_id: int | None = None
+    car_id: int
+    quantity: int = Field(default=1, ge=1, le=20)
+    delivery_option: Literal["pickup", "to_workshop", "to_customer"] = "pickup"
+    payment_method: Literal["cash", "apple_pay", "tamara", "tabby"] = "cash"
+    use_points: bool = False
+    appointment_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _one_item(self):
+        if (self.offer_id is None) == (self.product_id is None):
+            raise ValueError("اختر خدمة أو منتج واحد")
+        if self.offer_id and self.delivery_option != "pickup":
+            raise ValueError("التوصيل للمنتجات فقط")
+        if self.product_id and self.use_points:
+            raise ValueError("النقاط تُستبدل بخدمات أجرة اليد فقط")
+        return self
+
+
+def _load(db: Session, order_id: int, p: Principal) -> Order:
+    o = db.get(Order, order_id)
+    ok = o and ((p.role == "customer" and o.user_id == p.id) or
+                (p.role == "partner" and o.partner_id == p.id) or p.role == "admin")
+    if not ok:
+        raise HTTPException(404, "الطلب غير موجود")
+    return o
+
+
+def _view(db: Session, o: Order, role: str) -> dict:
+    d = {
+        "id": o.id, "title": o.title, "status": o.status, "payment_status": o.payment_status,
+        "payment_method": o.payment_method, "labor_price": o.labor_price, "parts_price": o.parts_price,
+        "quantity": o.quantity, "delivery_option": o.delivery_option, "delivery_fee": o.delivery_fee,
+        "points_discount": o.points_discount, "total": o.total, "warranty_days": o.warranty_days,
+        "car": o.car_summary, "appointment_at": o.appointment_at and o.appointment_at.isoformat(),
+        "delivered_at": o.delivered_at and o.delivered_at.isoformat(), "created_at": o.created_at.isoformat(),
+        "cancel_reason": o.cancel_reason,
+    }
+    partner = db.get(Partner, o.partner_id)
+    if role == "customer":
+        d["provider_code"] = partner.code
+        # location only after the partner accepts; name and phone never
+        if o.status in ("confirmed", "in_progress", "delivered"):
+            d["provider_map_url"] = partner.map_url
+        d["can_review"] = (o.status == "delivered" and o.payment_status == "paid"
+                           and db.scalar(select(Review.id).where(Review.order_id == o.id)) is None)
+        d["can_review_warranty"] = _warranty_review_open(db, o)
+    elif role == "partner":
+        u = db.get(User, o.user_id)
+        d["customer_name"] = (u.name.split()[0] if u and u.name else "عميل")
+        d["commission_rate"] = o.commission_rate
+        d["commission"] = round(o.total * o.commission_rate, 2)
+        red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
+        d["points_payout_from_terbas"] = red.platform_payout if red else 0
+    else:
+        d.update(user_id=o.user_id, partner_id=o.partner_id, partner_name=partner.legal_name,
+                 commission_rate=o.commission_rate)
+    return d
+
+
+def _warranty_review_open(db: Session, o: Order) -> bool:
+    if o.status != "delivered" or not o.delivered_at or o.warranty_days <= 0:
+        return False
+    if utcnow() < o.delivered_at + timedelta(days=o.warranty_days):
+        return False
+    return db.scalar(select(WarrantyReview.id).where(WarrantyReview.order_id == o.id)) is None
+
+
+@router.post("", status_code=201)
+def create_order(body: OrderIn, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
+    s = get_settings()
+    car = db.get(Car, body.car_id)
+    if not car or car.user_id != p.id:
+        raise HTTPException(422, "سجّل سيارتك أول")
+    o = Order(user_id=p.id, car_id=car.id, car_summary=car_summary(db, car), quantity=body.quantity,
+              delivery_option=body.delivery_option, payment_method=body.payment_method,
+              appointment_at=body.appointment_at, labor_price=0.0, parts_price=0.0, delivery_fee=0.0,
+              points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid")
+    redemption = None
+    if body.offer_id:
+        off = db.get(Offer, body.offer_id)
+        partner = off and db.get(Partner, off.partner_id)
+        if not off or not off.active or not partner or not partner.active:
+            raise HTTPException(404, "العرض غير متاح")
+        sd = db.get(ServiceDef, off.service_def_id)
+        o.partner_id, o.offer_id, o.title = partner.id, off.id, sd.name
+        o.labor_price, o.warranty_days, o.quantity = off.price, off.warranty_days, 1
+        if body.use_points:
+            reward = reward_for(db, sd.id, car.brand_id)
+            if not reward:
+                raise HTTPException(422, "هذي الخدمة ما تُستبدل بالنقاط")
+            if points_balance(db, p.id) < reward.points_cost:
+                raise HTTPException(422, "نقاطك ما تكفي")
+            o.points_discount = off.price
+            redemption = (reward, off.price * s.redemption_platform_share)
+    else:
+        pr = db.get(Product, body.product_id)
+        partner = pr and db.get(Partner, pr.partner_id)
+        if not pr or not pr.active or not partner or not partner.active:
+            raise HTTPException(404, "المنتج غير متاح")
+        if pr.stock < body.quantity:
+            raise HTTPException(409, "الكمية غير متوفرة")
+        pr.stock -= body.quantity
+        o.partner_id, o.product_id, o.title = partner.id, pr.id, pr.name
+        o.parts_price = round(pr.price * body.quantity, 2)
+        o.warranty_days = pr.warranty_days
+        o.delivery_fee = {"pickup": 0, "to_workshop": s.delivery_fee_to_workshop,
+                          "to_customer": s.delivery_fee_to_customer}[body.delivery_option]
+    o.commission_rate = commission_for(partner.kind)
+    o.total = round(o.labor_price + o.parts_price + o.delivery_fee - o.points_discount, 2)
+    db.add(o)
+    db.flush()
+    if redemption:
+        reward, payout = redemption
+        db.add(PointsEntry(user_id=p.id, points=-reward.points_cost, reason="استبدال نقاط", order_id=o.id))
+        db.add(Redemption(user_id=p.id, reward_id=reward.id, order_id=o.id, points=reward.points_cost,
+                          platform_payout=round(payout, 2)))
+    db.commit()
+    return _view(db, o, "customer")
+
+
+@router.get("")
+def list_orders(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    q = select(Order).order_by(Order.id.desc()).limit(100)
+    if p.role == "customer":
+        q = q.where(Order.user_id == p.id)
+    elif p.role == "partner":
+        q = q.where(Order.partner_id == p.id)
+    return [_view(db, o, p.role) for o in db.scalars(q)]
+
+
+@router.get("/{order_id}")
+def get_order(order_id: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    return _view(db, _load(db, order_id, p), p.role)
+
+
+# ---------- partner moves the order forward ----------
+TRANSITIONS = {
+    "confirm": ({"pending_confirm"}, "confirmed"),
+    "start": ({"confirmed"}, "in_progress"),
+    "deliver": ({"confirmed", "in_progress"}, "delivered"),  # "تم التسليم"
+}
+
+
+class StepIn(BaseModel):
+    appointment_at: datetime | None = None
+
+
+def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "StepIn | None") -> dict:
+    o = _load(db, order_id, p)
+    allowed_from, to = TRANSITIONS[action]
+    if o.status not in allowed_from:
+        raise HTTPException(409, "ما يمديك تسوي هالخطوة الحين")
+    o.status = to
+    if action == "confirm" and body and body.appointment_at:
+        o.appointment_at = body.appointment_at
+    if to == "delivered":
+        o.delivered_at = utcnow()
+        award_points_if_due(db, o)
+    db.commit()
+    return _view(db, o, "partner")
+
+
+@router.post("/{order_id}/confirm")
+def confirm(order_id: int, body: StepIn | None = None, p: Principal = Depends(require_partner),
+            db: Session = Depends(get_db)):
+    return _partner_step(db, order_id, "confirm", p, body)
+
+
+@router.post("/{order_id}/start")
+def start(order_id: int, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    return _partner_step(db, order_id, "start", p, None)
+
+
+@router.post("/{order_id}/deliver")
+def deliver(order_id: int, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """"تم التسليم" — opens the review once the order is also paid."""
+    return _partner_step(db, order_id, "deliver", p, None)
+
+
+@router.post("/{order_id}/cash-received")
+def cash_received(order_id: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    """Cash orders: the partner (or admin) records payment. Card/BNPL will come from the gateway webhook."""
+    if p.role not in ("partner", "admin"):
+        raise HTTPException(403, "غير مصرح")
+    o = _load(db, order_id, p)
+    if o.payment_method != "cash" or o.status == "cancelled":
+        raise HTTPException(409, "هذا الطلب ما يندفع كاش")
+    o.payment_status = "paid"
+    award_points_if_due(db, o)
+    db.commit()
+    return _view(db, o, p.role)
+
+
+class CancelIn(BaseModel):
+    reason: str = Field(default="", max_length=200)
+
+
+@router.post("/{order_id}/cancel")
+def cancel(order_id: int, body: CancelIn, p: Principal = Depends(current_principal),
+           db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    if o.status not in ("pending_confirm", "confirmed"):
+        raise HTTPException(409, "ما يمديك تلغي بعد ما بدأ الشغل، كلم الورشة بالمحادثة")
+    o.status, o.cancelled_by, o.cancel_reason = "cancelled", p.role, body.reason.strip()
+    if o.product_id:
+        pr = db.get(Product, o.product_id)
+        if pr:
+            pr.stock += o.quantity
+    red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
+    if red:
+        db.add(PointsEntry(user_id=o.user_id, points=red.points, reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+    if o.payment_status == "paid":
+        o.payment_status = "refund_pending"
+    db.commit()
+    return _view(db, o, p.role)
+
+
+# ---------- chat ----------
+class MessageIn(BaseModel):
+    body: str = Field(min_length=1, max_length=1000)
+
+
+@router.get("/{order_id}/messages")
+def messages(order_id: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    return [{"id": m.id, "from": m.sender_role, "body": m.body, "at": m.created_at.isoformat()}
+            for m in db.scalars(select(Message).where(Message.order_id == o.id).order_by(Message.id))]
+
+
+@router.post("/{order_id}/messages", status_code=201)
+def send_message(order_id: int, body: MessageIn, p: Principal = Depends(current_principal),
+                 db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    if o.status == "cancelled":
+        raise HTTPException(409, "الطلب ملغي")
+    m = Message(order_id=o.id, sender_role=p.role, body=mask_contacts(body.body.strip()))
+    db.add(m)
+    db.commit()
+    return {"id": m.id, "from": m.sender_role, "body": m.body, "at": m.created_at.isoformat()}
+
+
+# ---------- reviews ----------
+class ReviewIn(BaseModel):
+    dealing: int = Field(ge=1, le=5)
+    quality: int = Field(ge=1, le=5)
+    timeliness: int = Field(ge=1, le=5)
+    comment: str = Field(default="", max_length=500)
+
+
+@router.post("/{order_id}/review", status_code=201)
+def review(order_id: int, body: ReviewIn, p: Principal = Depends(require_customer),
+           db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    if o.status != "delivered" or o.payment_status != "paid":
+        raise HTTPException(409, "التقييم يفتح بعد الدفع والتسليم")
+    if db.scalar(select(Review.id).where(Review.order_id == o.id)):
+        raise HTTPException(409, "قيّمت هذا الطلب من قبل")
+    db.add(Review(order_id=o.id, partner_id=o.partner_id, user_id=p.id, dealing=body.dealing,
+                  quality=body.quality, timeliness=body.timeliness, comment=mask_contacts(body.comment)))
+    db.commit()
+    return {"ok": True}
+
+
+class WarrantyReviewIn(BaseModel):
+    needed_warranty: bool
+    honored: bool | None = None
+    comment: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.needed_warranty and self.honored is None:
+            raise ValueError("حدد هل التزمت الورشة بالضمان")
+        return self
+
+
+@router.post("/{order_id}/warranty-review", status_code=201)
+def warranty_review(order_id: int, body: WarrantyReviewIn, p: Principal = Depends(require_customer),
+                    db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    if not _warranty_review_open(db, o):
+        raise HTTPException(409, "تقييم الضمان يفتح بعد ما تخلص مدة الضمان")
+    db.add(WarrantyReview(order_id=o.id, partner_id=o.partner_id, needed_warranty=body.needed_warranty,
+                          honored=body.honored if body.needed_warranty else None,
+                          comment=mask_contacts(body.comment)))
+    db.commit()
+    return {"ok": True}

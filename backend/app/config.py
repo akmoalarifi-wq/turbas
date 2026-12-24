@@ -1,0 +1,60 @@
+"""Settings, read from environment variables prefixed TERBAS_."""
+from functools import lru_cache
+
+from pydantic import model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="TERBAS_", env_file=".env", extra="ignore")
+
+    env: str = "dev"  # dev | test | prod
+    database_url: str = "sqlite:///./terbas-dev.db"
+    secret_key: str = ""
+    cors_origins: list[str] = []
+    sms_provider: str = "console"  # console (dev only) | unifonic | taqnyat | msegat
+
+    otp_ttl_seconds: int = 300
+    otp_max_attempts: int = 5
+    otp_per_phone_per_hour: int = 5
+    otp_per_ip_per_hour: int = 20
+    session_ttl_days: int = 30
+
+    commission_workshop: float = 0.15
+    commission_shop: float = 0.10  # parts, tires, batteries, oils
+    sar_per_point: int = 10
+    redemption_platform_share: float = 0.5  # platform pays workshop 50% of a redeemed service
+    # delivery fees carried over from the old site's zones; to confirm with the owner
+    delivery_fee_to_workshop: float = 25
+    delivery_fee_to_customer: float = 35
+    tier_silver_min: float = 3000
+    tier_platinum_min: float = 10000
+    tier_silver_bonus: float = 0.10
+    tier_platinum_bonus: float = 0.20
+
+    @model_validator(mode="after")
+    def _check_prod(self):
+        if self.env == "prod":
+            problems = []
+            if len(self.secret_key) < 32:
+                problems.append("TERBAS_SECRET_KEY must be at least 32 chars")
+            if self.sms_provider == "console":
+                problems.append("TERBAS_SMS_PROVIDER cannot be console in prod")
+            if self.database_url.startswith("sqlite"):
+                problems.append("use PostgreSQL in prod")
+            if not self.cors_origins:
+                problems.append("TERBAS_CORS_ORIGINS must list allowed origins")
+            if problems:
+                raise ValueError("; ".join(problems))
+        elif not self.secret_key:
+            self.secret_key = "dev-only-secret-not-for-production-use!!"
+        return self
+
+    @property
+    def is_dev(self) -> bool:
+        return self.env in ("dev", "test")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
