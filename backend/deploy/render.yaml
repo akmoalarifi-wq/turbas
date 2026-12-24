@@ -1,0 +1,23 @@
+# Template for a NEW Render service for Terbas v2. Not active: Render only reads render.yaml at the repo root,
+# and the root one still runs the current site. Using this needs the owner's go-ahead and a paid database plan
+# (Render's free PostgreSQL is deleted after 30 days and has no backups).
+services:
+  - type: web
+    name: terbas-api
+    runtime: docker
+    rootDir: backend
+    healthCheckPath: /api/health
+    envVars:
+      - key: TERBAS_ENV
+        value: prod
+      - key: TERBAS_DATABASE_URL
+        fromDatabase: { name: terbas-db, property: connectionString }
+      - key: TERBAS_SECRET_KEY
+        generateValue: true
+      - key: TERBAS_SMS_PROVIDER
+        sync: false   # set when the SMS provider is chosen
+      - key: TERBAS_CORS_ORIGINS
+        value: '["https://terbas.sa"]'
+databases:
+  - name: terbas-db
+    plan: basic-256mb

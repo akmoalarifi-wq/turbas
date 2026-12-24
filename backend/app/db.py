@@ -17,6 +17,10 @@ _SessionLocal = None
 def init_engine(url: str | None = None):
     global _engine, _SessionLocal
     url = url or get_settings().database_url
+    if url.startswith("postgres://"):  # Render/Heroku style URL
+        url = "postgresql+psycopg://" + url[len("postgres://"):]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://"):]
     kwargs = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}

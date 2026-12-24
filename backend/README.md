@@ -25,8 +25,13 @@ uvicorn app.main:app --reload
 pytest -q
 ```
 
+## Database and deploy
+- Schema changes go through Alembic: `alembic revision --autogenerate -m "..."`, then `alembic upgrade head`.
+- `Dockerfile` runs migrations, then the server, as a non-root user.
+- `deploy/render.yaml` is a template for a new Render service with PostgreSQL. It is not active and nothing is deployed.
+
 ## Still to do before launch
 - Pick the SMS provider (Unifonic / Taqnyat / Msegat) and wire it in `app/sms.py`.
 - Payment gateway (Apple Pay, Tamara, Tabby) via a SAMA-licensed provider; webhooks set `payment_status`.
-- Database migrations (Alembic) and managed PostgreSQL with backups.
+- A managed PostgreSQL with daily backups (and a run of the tests against it).
 - Image upload for products, push notifications, delivery fees (25/35 SAR copied from v1, to confirm).
