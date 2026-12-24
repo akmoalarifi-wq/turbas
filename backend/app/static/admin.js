@@ -1,0 +1,146 @@
+"use strict";
+// All text goes in with textContent: nothing from the API is ever parsed as HTML.
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem("terbas_admin") || "";
+
+async function api(path, opts = {}) {
+  const res = await fetch("/api/v1" + path, {
+    method: opts.method || (opts.body ? "POST" : "GET"),
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) { setToken(""); }
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "خطأ " + res.status);
+  return data;
+}
+function setToken(t) {
+  token = t;
+  if (t) sessionStorage.setItem("terbas_admin", t); else sessionStorage.removeItem("terbas_admin");
+  $("login").hidden = !!t; $("app").hidden = !t; $("logout").hidden = !t;
+}
+function el(tag, text, attrs = {}) {
+  const e = document.createElement(tag);
+  if (text !== undefined && text !== null) e.textContent = String(text);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "onclick") e.addEventListener("click", v); else e.setAttribute(k, v);
+  }
+  return e;
+}
+function table(rows, cols, onRow) {
+  const t = el("table"), head = el("tr");
+  cols.forEach(([, label]) => head.append(el("th", label)));
+  t.append(head);
+  rows.forEach((r) => {
+    const tr = el("tr");
+    cols.forEach(([key]) => tr.append(el("td", typeof key === "function" ? key(r) : r[key] ?? "")));
+    if (onRow) { tr.style.cursor = "pointer"; tr.addEventListener("click", () => onRow(r)); }
+    t.append(tr);
+  });
+  return t;
+}
+function form(fields, submitLabel, onSubmit) {
+  const box = el("div", null, { class: "card" }), inputs = {};
+  fields.forEach(([name, label, type]) => {
+    let i;
+    if (Array.isArray(type)) { i = el("select"); type.forEach(([v, l]) => i.append(el("option", l, { value: v }))); }
+    else i = el("input", null, { placeholder: label, type: type || "text" });
+    inputs[name] = i; box.append(i);
+  });
+  const err = el("p", null, { class: "err" });
+  box.append(el("button", submitLabel, { onclick: async () => {
+    err.textContent = "";
+    const vals = {};
+    for (const [k, i] of Object.entries(inputs)) vals[k] = i.value.trim();
+    try { await onSubmit(vals); } catch (e) { err.textContent = e.message; }
+  } }), err);
+  return box;
+}
+const view = () => { const v = $("view"); v.replaceChildren(); return v; };
+const num = (v) => (v === "" ? null : Number(v));
+
+const tabs = {
+  async stats() {
+    const s = await api("/admin/stats");
+    view().append(table([s], [["customers", "عملاء"], ["partners", "شركاء"], ["orders", "طلبات"],
+      ["delivered_paid", "مكتملة ومدفوعة"], ["sales", "مبيعات"], ["commission", "عمولة"], ["points_payouts", "مدفوع عن النقاط"]]));
+  },
+  async orders() {
+    const rows = await api("/orders");
+    view().append(table(rows, [["id", "#"], ["title", "الطلب"], ["partner_name", "الشريك"], ["status", "الحالة"],
+      ["payment_status", "الدفع"], ["total", "المبلغ"], [(r) => r.created_at.slice(0, 16), "التاريخ"]], (r) => openChat(r.id)));
+  },
+  async chats() {
+    const rows = await api("/admin/conversations");
+    view().append(table(rows, [["order_id", "الطلب"], ["messages", "رسائل"], [(r) => r.last_at.slice(0, 16), "آخر رسالة"]],
+      (r) => openChat(r.order_id)));
+  },
+  async partners() {
+    const [rows, areas] = await Promise.all([api("/admin/partners"), api("/areas")]);
+    const v = view();
+    v.append(form([["kind", "النوع", [["workshop", "ورشة"], ["parts", "قطع غيار"], ["tires", "كفرات"], ["batteries", "بطاريات"], ["oils", "زيوت"]]],
+      ["legal_name", "الاسم (ما يظهر للعميل)"], ["phone", "جوال الشريك"], ["area_id", "المنطقة", areas.map((a) => [a.id, a.name])],
+      ["map_url", "رابط الموقع (https)"], ["google_rating", "تقييم قوقل", "number"]], "أضف شريك", async (f) => {
+      await api("/admin/partners", { body: { ...f, area_id: Number(f.area_id), google_rating: num(f.google_rating) } });
+      tabs.partners();
+    }));
+    v.append(table(rows, [["code", "الكود"], ["legal_name", "الاسم"], ["kind", "النوع"], ["phone", "الجوال"],
+      ["google_rating", "قوقل"], [(r) => (r.active ? "فعال" : "موقوف"), "الحالة"]], async (r) => {
+      if (confirm((r.active ? "إيقاف " : "تفعيل ") + r.legal_name + "؟")) {
+        await api(`/admin/partners/${r.id}/active?active=${!r.active}`, { method: "POST" }); tabs.partners();
+      }
+    }));
+  },
+  async rewards() {
+    const [rows, brands] = await Promise.all([api("/admin/rewards"), api("/vehicles/brands")]);
+    const v = view();
+    v.append(form([["q", "ابحث عن الخدمة"], ["brand_id", "الماركة", [["", "كل الماركات"], ...brands.map((b) => [b.id, b.name_ar])]],
+      ["points_cost", "النقاط المطلوبة", "number"]], "أضف سعر مكافأة", async (f) => {
+      const svc = (await api("/services?q=" + encodeURIComponent(f.q)))[0];
+      if (!svc) throw new Error("ما لقيت الخدمة");
+      await api("/admin/rewards", { body: { service_def_id: svc.id, brand_id: num(f.brand_id), points_cost: Number(f.points_cost) } });
+      tabs.rewards();
+    }));
+    const bname = Object.fromEntries(brands.map((b) => [b.id, b.name_ar]));
+    v.append(table(rows, [["service_name", "الخدمة"], [(r) => bname[r.brand_id] || "كل الماركات", "الماركة"], ["points_cost", "النقاط"]]));
+  },
+  async promos() {
+    view().append(form([["title", "العنوان"], ["body", "النص"]], "أضف عرض للصفحة الرئيسية", async (f) => {
+      await api("/admin/promotions", { body: f }); alert("انضاف");
+    }));
+  },
+  async warranty() {
+    const rows = await api("/admin/warranty-reviews");
+    view().append(table(rows, [["order_id", "الطلب"], ["partner_id", "الشريك"],
+      [(r) => (!r.needed_warranty ? "ما احتاج" : r.honored ? "التزموا" : "ماطلوا"), "النتيجة"], ["comment", "تعليق"]]));
+  },
+};
+
+async function openChat(orderId) {
+  const msgs = await api(`/orders/${orderId}/messages`);
+  const v = view();
+  v.append(el("h3", "محادثة الطلب #" + orderId));
+  if (!msgs.length) v.append(el("p", "ما فيه رسائل"));
+  msgs.forEach((m) => v.append(el("div", `${m.from === "customer" ? "العميل" : m.from === "partner" ? "الشريك" : "الإدارة"}: ${m.body}`,
+    { class: "msg " + m.from })));
+}
+
+$("send").addEventListener("click", async () => {
+  $("msg").textContent = "";
+  try {
+    await api("/auth/otp/request", { body: { phone: $("phone").value, role: "admin" } });
+    $("code").hidden = false; $("verify").hidden = false;
+  } catch (e) { $("msg").textContent = e.message; }
+});
+$("verify").addEventListener("click", async () => {
+  $("msg").textContent = "";
+  try {
+    const r = await api("/auth/otp/verify", { body: { phone: $("phone").value, code: $("code").value, role: "admin" } });
+    setToken(r.token); tabs.stats();
+  } catch (e) { $("msg").textContent = e.message; }
+});
+$("logout").addEventListener("click", async () => { try { await api("/auth/logout", { method: "POST" }); } catch {} setToken(""); });
+document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () =>
+  tabs[b.dataset.tab]().catch((e) => { view().append(el("p", e.message, { class: "err" })); })));
+setToken(token);
+if (token) tabs.stats().catch(() => {});

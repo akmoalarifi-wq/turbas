@@ -58,3 +58,10 @@ def test_logout_revokes(client):
 def test_admin_login(client):
     h = login(client, "0555555555", role="admin")
     assert client.get("/api/v1/admin/stats", headers=h).status_code == 200
+
+
+def test_admin_page_served_with_csp(client):
+    r = client.get("/admin")
+    assert r.status_code == 200 and "script-src 'self'" in r.headers["content-security-policy"]
+    assert client.get("/admin/admin.js").status_code == 200
+    assert client.get("/admin/../app/config.py").status_code == 404

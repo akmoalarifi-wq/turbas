@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ترباس · الإدارة</title>
+<link rel="stylesheet" href="/admin/admin.css">
+</head>
+<body>
+<header><h1>ترباس · الإدارة</h1><button id="logout" hidden>خروج</button></header>
+<main>
+  <section id="login">
+    <input id="phone" placeholder="رقم جوال الأدمن" inputmode="tel" autocomplete="tel">
+    <button id="send">أرسل الرمز</button>
+    <input id="code" placeholder="الرمز" inputmode="numeric" maxlength="6" autocomplete="one-time-code" hidden>
+    <button id="verify" hidden>دخول</button>
+    <p id="msg" class="err"></p>
+  </section>
+  <section id="app" hidden>
+    <nav>
+      <button data-tab="stats">الأرقام</button><button data-tab="orders">الطلبات</button>
+      <button data-tab="chats">المحادثات</button><button data-tab="partners">الشركاء</button>
+      <button data-tab="rewards">مكافآت النقاط</button><button data-tab="promos">العروض</button>
+      <button data-tab="warranty">تقييم الضمان</button>
+    </nav>
+    <div id="view"></div>
+  </section>
+</main>
+<script src="/admin/admin.js"></script>
+</body>
+</html>

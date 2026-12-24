@@ -1,5 +1,8 @@
 """Terbas v2 API."""
-from fastapi import FastAPI, Request
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import get_settings
@@ -30,6 +33,20 @@ def create_app() -> FastAPI:
 
     for r in (auth.router, catalog.router, me.router, orders.router, partner.router, admin.router):
         app.include_router(r, prefix="/api/v1")
+
+    static = Path(__file__).parent / "static"
+    admin_files = {"": "admin.html", "admin.js": "admin.js", "admin.css": "admin.css"}
+
+    @app.get("/admin", include_in_schema=False)
+    @app.get("/admin/{name}", include_in_schema=False)
+    def admin_page(name: str = ""):
+        if name not in admin_files:
+            raise HTTPException(404)
+        resp = FileResponse(static / admin_files[name])
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
+            "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+        return resp
 
     @app.get("/api/health")
     def health():
