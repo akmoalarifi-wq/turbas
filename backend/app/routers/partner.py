@@ -92,6 +92,8 @@ def _own_offer(db: Session, p: Principal, offer_id: int) -> Offer:
 def edit_offer(offer_id: int, body: OfferIn, p: Principal = Depends(require_partner),
                db: Session = Depends(get_db)):
     o = _own_offer(db, p, offer_id)
+    if not db.get(ServiceDef, body.service_def_id):
+        raise HTTPException(422, "الخدمة غير موجودة")
     for k, v in body.model_dump().items():
         setattr(o, k, v)
     db.commit()

@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     otp_max_attempts: int = 5
     otp_per_phone_per_hour: int = 5
     otp_per_ip_per_hour: int = 20
+    otp_global_per_hour: int = 500  # caps SMS spend if someone rotates numbers and IPs
+    max_open_orders: int = 10
     session_ttl_days: int = 30
 
     commission_workshop: float = 0.15

@@ -57,6 +57,9 @@ def request_otp(body: OtpRequest, request: Request, db: Session = Depends(get_db
         OtpChallenge.phone == phone, OtpChallenge.created_at > hour_ago))
     by_ip = db.scalar(select(func.count()).select_from(OtpChallenge).where(
         OtpChallenge.ip == ip, OtpChallenge.created_at > hour_ago))
+    total = db.scalar(select(func.count()).select_from(OtpChallenge).where(OtpChallenge.created_at > hour_ago))
+    if total >= s.otp_global_per_hour:
+        raise HTTPException(503, "الخدمة مشغولة، حاول بعد شوي")
     if by_phone >= s.otp_per_phone_per_hour or by_ip >= s.otp_per_ip_per_hour:
         raise HTTPException(429, "محاولات كثيرة، حاول بعد ساعة")
 

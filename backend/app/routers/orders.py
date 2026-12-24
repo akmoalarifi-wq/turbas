@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -98,6 +98,10 @@ def create_order(body: OrderIn, p: Principal = Depends(require_customer), db: Se
     car = db.get(Car, body.car_id)
     if not car or car.user_id != p.id:
         raise HTTPException(422, "سجّل سيارتك أول")
+    open_count = db.scalar(select(func.count()).select_from(Order).where(
+        Order.user_id == p.id, Order.status.in_(("pending_confirm", "confirmed", "in_progress"))))
+    if open_count >= s.max_open_orders:
+        raise HTTPException(429, "عندك طلبات مفتوحة كثير، أنهِ بعضها أول")
     o = Order(user_id=p.id, car_id=car.id, car_summary=car_summary(db, car), quantity=body.quantity,
               delivery_option=body.delivery_option, payment_method=body.payment_method,
               appointment_at=body.appointment_at, labor_price=0.0, parts_price=0.0, delivery_fee=0.0,

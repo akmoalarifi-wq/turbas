@@ -171,3 +171,12 @@ def test_me_keeps_user_name(client):
     h = login(client, "0551230008", name="سعد")
     me = client.get("/api/v1/me", headers=h).json()
     assert me["name"] == "سعد" and me["tier_name"] == "عادي"
+
+
+def test_open_orders_cap(client):
+    cust = login(client, "0551230009")
+    car = _car(client, cust)
+    offer = _offer(client)[0]
+    for _ in range(10):
+        assert client.post("/api/v1/orders", headers=cust, json={"offer_id": offer["id"], "car_id": car}).status_code == 201
+    assert client.post("/api/v1/orders", headers=cust, json={"offer_id": offer["id"], "car_id": car}).status_code == 429
