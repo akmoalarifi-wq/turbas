@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     push_enabled: bool = False  # send real Expo pushes
     storage: str = "local"  # local (dev) | s3
     media_dir: str = "./media"
+    s3_bucket: str = ""
+    s3_endpoint: str = ""  # e.g. https://<account>.r2.cloudflarestorage.com ; empty for AWS
+    s3_key_id: str = ""
+    s3_secret: str = ""
+    s3_public_base: str = ""  # public URL in front of the bucket
 
     otp_ttl_seconds: int = 300
     otp_max_attempts: int = 5
@@ -53,6 +58,8 @@ class Settings(BaseSettings):
                 problems.append("TERBAS_SMS_PROVIDER cannot be console in prod")
             if self.payment_provider == "fake":
                 problems.append("TERBAS_PAYMENT_PROVIDER cannot be fake in prod")
+            if self.storage == "local":
+                problems.append("TERBAS_STORAGE should be s3 in prod (local disk is wiped on redeploy)")
             if self.database_url.startswith("sqlite"):
                 problems.append("use PostgreSQL in prod")
             if not self.cors_origins:

@@ -2,7 +2,7 @@ import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { api, sar } from "../../lib/api";
-import { Button, Card, Chip, ErrorText, Screen, T, Title } from "../../components/ui";
+import { Button, Card, Chip, ErrorText, Input, Screen, T, Title } from "../../components/ui";
 
 const DELIVERY = [["pickup", "استلام من المحل", 0], ["to_workshop", "توصيل للورشة", 25], ["to_customer", "توصيل لموقعي", 35]] as const;
 const PAY = [["cash", "كاش", true], ["apple_pay", "Apple Pay", false], ["tamara", "تمارا", false], ["tabby", "تابي", false]] as const;
@@ -17,6 +17,7 @@ export default function NewOrder() {
   const [qty, setQty] = useState(isProduct ? 1 : 1);
   const [delivery, setDelivery] = useState<string>("pickup");
   const [pay, setPay] = useState("cash");
+  const [address, setAddress] = useState("");
   const [reward, setReward] = useState<Reward | null>(null);
   const [usePoints, setUsePoints] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -42,7 +43,7 @@ export default function NewOrder() {
       const o = await api<{ id: number }>("/orders", { body: {
         offer_id: p.offer_id ? Number(p.offer_id) : undefined, product_id: isProduct ? Number(p.product_id) : undefined,
         car_id: carId, quantity: qty, delivery_option: isProduct ? delivery : "pickup", payment_method: pay,
-        use_points: usePoints } });
+        use_points: usePoints, delivery_address: isProduct && delivery !== "pickup" ? address : "" } });
       router.replace({ pathname: "/order/[id]", params: { id: o.id } });
     } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
   };
@@ -62,6 +63,10 @@ export default function NewOrder() {
             <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
               {DELIVERY.map(([k, label, f]) => <Chip key={k} label={f ? `${label} (+${f})` : label} on={delivery === k} onPress={() => setDelivery(k)} />)}
             </View>
+            {delivery !== "pickup" && (
+              <Input placeholder={delivery === "to_workshop" ? "اسم الورشة وموقعها" : "عنوانك (الحي والشارع)"} value={address}
+                onChangeText={setAddress} maxLength={300} multiline />
+            )}
           </>
         )}
         {reward && (
@@ -78,7 +83,8 @@ export default function NewOrder() {
         </View>
         <Card><T bold>الإجمالي: {sar(total)}</T><T muted>اسم الورشة ورقمها ما يظهرون، والتواصل يكون بالمحادثة داخل التطبيق</T></Card>
         <ErrorText msg={err} />
-        <Button title="أرسل الطلب" onPress={submit} busy={busy} disabled={!carId} />
+        <Button title="أرسل الطلب" onPress={submit} busy={busy}
+          disabled={!carId || (isProduct && delivery !== "pickup" && address.trim().length < 5)} />
       </ScrollView>
     </Screen>
   );

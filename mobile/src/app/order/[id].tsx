@@ -8,7 +8,7 @@ import { Button, C, Card, Chip, ErrorText, Input, Loading, Screen, T } from "../
 type Order = { id: number; title: string; status: string; payment_status: string; total: number; car: string;
   provider_code: string; provider_map_url?: string; warranty_days: number; can_review: boolean;
   can_review_warranty: boolean; points_discount: number; payment_method: string;
-  customer_name?: string; commission?: number; points_payout_from_terbas?: number };
+  customer_name?: string; commission?: number; points_payout_from_terbas?: number; delivery_address?: string };
 type Msg = { id: number; from: string; body: string; at: string };
 
 function Rate({ label, v, set }: { label: string; v: number; set: (n: number) => void }) {
@@ -59,6 +59,7 @@ export default function OrderScreen() {
         {isPartner && ["confirmed", "in_progress"].includes(o.status) && <Button title="تم التسليم" onPress={() => act(() => api(`/orders/${id}/deliver`, { method: "POST" }))} />}
         {isPartner && o.payment_method === "cash" && o.payment_status === "unpaid" && o.status !== "cancelled" &&
           <Button kind="ghost" title="استلمت المبلغ كاش" onPress={() => act(() => api(`/orders/${id}/cash-received`, { method: "POST" }))} />}
+        {!!o.delivery_address && <T muted>التوصيل إلى: {o.delivery_address}</T>}
         {!!o.provider_map_url && <Button kind="ghost" title="الموقع على الخريطة" onPress={() => Linking.openURL(o.provider_map_url!)} />}
         {["pending_confirm", "confirmed"].includes(o.status) &&
           <Button kind="ghost" title="إلغاء الطلب" onPress={() => act(() => api(`/orders/${id}/cancel`, { body: {} }))} />}

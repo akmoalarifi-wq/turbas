@@ -1,7 +1,8 @@
 import os
 
 os.environ["TERBAS_ENV"] = "test"
-os.environ["TERBAS_DATABASE_URL"] = "sqlite://"
+TEST_DB = os.environ.get("TERBAS_TEST_DATABASE_URL", "sqlite://")
+os.environ["TERBAS_DATABASE_URL"] = TEST_DB
 os.environ["TERBAS_SMS_PROVIDER"] = "console"
 
 import pytest  # noqa: E402
@@ -15,7 +16,8 @@ from app.sms import ConsoleSms  # noqa: E402
 
 @pytest.fixture()
 def client():
-    engine = dbmod.init_engine("sqlite://")
+    engine = dbmod.init_engine(TEST_DB)
+    Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     from app.seed import make_admin, seed_catalog, seed_demo
     with Session(engine) as s:

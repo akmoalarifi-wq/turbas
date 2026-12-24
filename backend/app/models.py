@@ -206,6 +206,7 @@ class Order(Base):
     parts_price: Mapped[float] = mapped_column(Float, default=0)
     delivery_option: Mapped[str] = mapped_column(String(16), default="pickup")
     delivery_fee: Mapped[float] = mapped_column(Float, default=0)
+    delivery_address: Mapped[str] = mapped_column(String(300), default="")  # shown to the partner after it confirms
     points_discount: Mapped[float] = mapped_column(Float, default=0)  # labor covered by points
     total: Mapped[float] = mapped_column(Float, default=0)  # what the customer pays
     commission_rate: Mapped[float] = mapped_column(Float, default=0)

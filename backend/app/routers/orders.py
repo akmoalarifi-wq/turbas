@@ -32,6 +32,7 @@ class OrderIn(BaseModel):
     payment_method: Literal["cash", "apple_pay", "tamara", "tabby"] = "cash"
     use_points: bool = False
     appointment_at: datetime | None = None
+    delivery_address: str = Field(default="", max_length=300)
 
     @model_validator(mode="after")
     def _one_item(self):
@@ -41,6 +42,8 @@ class OrderIn(BaseModel):
             raise ValueError("التوصيل للمنتجات فقط")
         if self.product_id and self.use_points:
             raise ValueError("النقاط تُستبدل بخدمات أجرة اليد فقط")
+        if self.delivery_option != "pickup" and len(self.delivery_address.strip()) < 5:
+            raise ValueError("اكتب عنوان التوصيل")
         return self
 
 
@@ -66,6 +69,7 @@ def _view(db: Session, o: Order, role: str) -> dict:
     partner = db.get(Partner, o.partner_id)
     if role == "customer":
         d["provider_code"] = partner.code
+        d["delivery_address"] = o.delivery_address
         # location only after the partner accepts; name and phone never
         if o.status in ("confirmed", "in_progress", "delivered"):
             d["provider_map_url"] = partner.map_url
@@ -77,11 +81,13 @@ def _view(db: Session, o: Order, role: str) -> dict:
         d["customer_name"] = (u.name.split()[0] if u and u.name else "عميل")
         d["commission_rate"] = o.commission_rate
         d["commission"] = round(o.total * o.commission_rate, 2)
+        if o.delivery_address and o.status in ("confirmed", "in_progress", "delivered"):
+            d["delivery_address"] = o.delivery_address
         red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
         d["points_payout_from_terbas"] = red.platform_payout if red else 0
     else:
         d.update(user_id=o.user_id, partner_id=o.partner_id, partner_name=partner.legal_name,
-                 commission_rate=o.commission_rate)
+                 commission_rate=o.commission_rate, delivery_address=o.delivery_address)
     return d
 
 
@@ -117,7 +123,8 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
     o = Order(user_id=p.id, car_id=car.id, car_summary=car_summary(db, car), quantity=body.quantity,
               delivery_option=body.delivery_option, payment_method=body.payment_method,
               appointment_at=body.appointment_at, labor_price=0.0, parts_price=0.0, delivery_fee=0.0,
-              points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid")
+              points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid",
+              delivery_address=mask_contacts(body.delivery_address.strip()) if body.delivery_option != "pickup" else "")
     redemption = None
     if body.offer_id:
         off = db.get(Offer, body.offer_id)

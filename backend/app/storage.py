@@ -37,8 +37,32 @@ class LocalStorage:
         return f"/media/{key}"
 
 
+class S3Storage:
+    """Any S3-compatible bucket (AWS S3, Cloudflare R2). Objects are public-read by key; keys are random."""
+
+    def __init__(self, bucket: str, endpoint: str, key_id: str, secret: str, public_base: str):
+        import boto3
+        if not all((bucket, key_id, secret, public_base)):
+            raise RuntimeError("TERBAS_S3_* settings are incomplete")
+        self.bucket, self.public_base = bucket, public_base.rstrip("/")
+        self.client = boto3.client("s3", endpoint_url=endpoint or None, aws_access_key_id=key_id,
+                                   aws_secret_access_key=secret)
+
+    def put(self, data: bytes, ext: str) -> str:
+        key = f"p/{secrets.token_hex(16)}.{ext}"
+        ctype = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}[ext]
+        self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=ctype,
+                               CacheControl="public, max-age=31536000, immutable")
+        return key
+
+    def url(self, key: str) -> str:
+        return f"{self.public_base}/{key}"
+
+
 def get_storage() -> Storage:
     s = get_settings()
     if s.storage == "local":
         return LocalStorage(Path(s.media_dir))
+    if s.storage == "s3":
+        return S3Storage(s.s3_bucket, s.s3_endpoint, s.s3_key_id, s.s3_secret, s.s3_public_base)
     raise NotImplementedError(f"storage '{s.storage}' not wired yet")

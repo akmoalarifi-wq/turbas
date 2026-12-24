@@ -142,7 +142,16 @@ def test_product_stock_and_delivery(client):
     tire = client.get("/api/v1/products", params={"kind": "tires", "tire_width": 265, "tire_rim": 17}).json()[0]
     r = client.post("/api/v1/orders", headers=cust, json={"product_id": tire["id"], "car_id": car, "quantity": 4,
                                                            "delivery_option": "to_customer"})
+    assert r.status_code == 422  # address required
+    r = client.post("/api/v1/orders", headers=cust, json={"product_id": tire["id"], "car_id": car, "quantity": 4,
+                                                           "delivery_option": "to_customer",
+                                                           "delivery_address": "حي العريجاء، شارع 12"})
     assert r.status_code == 201 and r.json()["total"] == 4 * 420 + 35
+    shop = login(client, "0500000010", role="partner")
+    oid = r.json()["id"]
+    assert "delivery_address" not in client.get(f"/api/v1/orders/{oid}", headers=shop).json()  # hidden until confirm
+    client.post(f"/api/v1/orders/{oid}/confirm", headers=shop)
+    assert client.get(f"/api/v1/orders/{oid}", headers=shop).json()["delivery_address"].startswith("حي")
     r = client.post("/api/v1/orders", headers=cust, json={"product_id": tire["id"], "car_id": car, "quantity": 5})
     assert r.status_code == 409  # only 4 left
 
