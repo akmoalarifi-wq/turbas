@@ -6,6 +6,7 @@ services:
     name: terbas-api
     runtime: docker
     rootDir: backend
+    region: frankfurt   # EU region: GDPR-adequate, see docs/vendors.md (PDPL transfer rules)
     healthCheckPath: /api/health
     envVars:
       - key: TERBAS_ENV
@@ -20,4 +21,5 @@ services:
         value: '["https://terbas.sa"]'
 databases:
   - name: terbas-db
+    region: frankfurt
     plan: basic-256mb
