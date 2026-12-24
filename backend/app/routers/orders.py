@@ -12,7 +12,7 @@ from .. import push
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
-    Car, Message, Offer, Order, Partner, PointsEntry, Product, Redemption, Review, ServiceDef, User,
+    Car, Message, Offer, Order, Partner, PointsEntry, Product, Redemption, Report, Review, ServiceDef, User,
     WarrantyReview, utcnow,
 )
 from ..security import Principal, current_principal, require_customer, require_partner
@@ -334,5 +334,20 @@ def warranty_review(order_id: int, body: WarrantyReviewIn, p: Principal = Depend
     db.add(WarrantyReview(order_id=o.id, partner_id=o.partner_id, needed_warranty=body.needed_warranty,
                           honored=body.honored if body.needed_warranty else None,
                           comment=mask_contacts(body.comment)))
+    db.commit()
+    return {"ok": True}
+
+
+class ReportIn(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@router.post("/{order_id}/report", status_code=201)
+def report(order_id: int, body: ReportIn, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    """Report abuse in this order's chat or review. The admin reviews it."""
+    o = _load(db, order_id, p)
+    if p.role == "admin":
+        raise HTTPException(403, "غير مصرح")
+    db.add(Report(order_id=o.id, reporter_role=p.role, reporter_id=p.id, reason=body.reason.strip()))
     db.commit()
     return {"ok": True}

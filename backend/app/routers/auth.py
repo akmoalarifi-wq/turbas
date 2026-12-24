@@ -47,6 +47,16 @@ def _account_exists(db: Session, role: str, phone: str) -> bool:
                                            User.deleted_at.is_(None))) is not None
 
 
+def _is_review(phone: str, role: str) -> bool:
+    s = get_settings()
+    if not s.review_phone or role != "customer":
+        return False
+    try:
+        return phone == normalize_phone(s.review_phone)
+    except ValueError:
+        return False
+
+
 @router.post("/otp/request")
 def request_otp(body: OtpRequest, request: Request, db: Session = Depends(get_db)):
     s = get_settings()
@@ -63,6 +73,8 @@ def request_otp(body: OtpRequest, request: Request, db: Session = Depends(get_db
     if by_phone >= s.otp_per_phone_per_hour or by_ip >= s.otp_per_ip_per_hour:
         raise HTTPException(429, "محاولات كثيرة، حاول بعد ساعة")
 
+    if _is_review(phone, body.role):
+        return {"sent": True, "expires_in": s.otp_ttl_seconds}
     # Same answer whether or not a partner/admin account exists, so numbers can't be probed.
     if _account_exists(db, body.role, phone):
         db.execute(update(OtpChallenge).where(
@@ -84,6 +96,18 @@ def request_otp(body: OtpRequest, request: Request, db: Session = Depends(get_db
 def verify_otp(body: OtpVerify, db: Session = Depends(get_db)):
     s = get_settings()
     phone = _phone(body.phone)
+    if _is_review(phone, body.role):
+        import hmac as _h
+        if not _h.compare_digest(body.code, s.review_code):
+            raise HTTPException(400, "الرمز غير صحيح")
+        user = db.scalar(select(User).where(User.phone == phone))
+        if user is None:
+            user = User(phone=phone, name="App Review")
+            db.add(user)
+            db.flush()
+        token = issue_session(db, "customer", user.id)
+        db.commit()
+        return {"token": token, "role": "customer", "profile": {"id": user.id, "name": user.name, "phone": user.phone}}
     ch = db.scalar(select(OtpChallenge).where(
         OtpChallenge.phone == phone, OtpChallenge.purpose == body.role, OtpChallenge.used.is_(False),
     ).order_by(OtpChallenge.id.desc()))

@@ -29,6 +29,9 @@ export default function OrderScreen() {
   const [text, setText] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [r, setR] = useState({ dealing: 0, quality: 0, timeliness: 0 });
+  const [reporting, setReporting] = useState(false);
+  const [reason, setReason] = useState("");
+  const [reported, setReported] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -88,6 +91,14 @@ export default function OrderScreen() {
           </View>
         )} />
       <ErrorText msg={err} />
+      {reported ? <T muted>وصلنا بلاغك، بنراجعه.</T> : reporting ? (
+        <View>
+          <Input placeholder="وش صار؟" value={reason} onChangeText={setReason} maxLength={500} />
+          <Button kind="danger" title="أرسل البلاغ" disabled={reason.trim().length < 3} onPress={() => act(async () => {
+            await api(`/orders/${id}/report`, { body: { reason } }); setReporting(false); setReported(true);
+          })} />
+        </View>
+      ) : <Button kind="ghost" title="بلّغ عن إساءة" onPress={() => setReporting(true)} />}
       {o.status !== "cancelled" && (
         <View style={{ flexDirection: "row-reverse", alignItems: "center" }}>
           <Input style={{ flex: 1 }} placeholder="اكتب رسالة" value={text} onChangeText={setText} maxLength={1000} />

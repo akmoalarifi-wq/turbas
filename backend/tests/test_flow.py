@@ -180,3 +180,14 @@ def test_open_orders_cap(client):
     for _ in range(10):
         assert client.post("/api/v1/orders", headers=cust, json={"offer_id": offer["id"], "car_id": car}).status_code == 201
     assert client.post("/api/v1/orders", headers=cust, json={"offer_id": offer["id"], "car_id": car}).status_code == 429
+
+
+def test_report_chat_abuse(client):
+    cust = login(client, "0551230010")
+    car = _car(client, cust)
+    oid = client.post("/api/v1/orders", headers=cust, json={"offer_id": _offer(client)[0]["id"], "car_id": car}).json()["id"]
+    assert client.post(f"/api/v1/orders/{oid}/report", headers=cust, json={"reason": "كلام مسيء"}).status_code == 201
+    stranger = login(client, "0551230011")
+    assert client.post(f"/api/v1/orders/{oid}/report", headers=stranger, json={"reason": "xxx"}).status_code == 404
+    admin = login(client, "0555555555", role="admin")
+    assert client.get("/api/v1/admin/reports", headers=admin).json()[0]["order_id"] == oid

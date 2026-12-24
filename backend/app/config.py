@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     otp_per_ip_per_hour: int = 20
     otp_global_per_hour: int = 500  # caps SMS spend if someone rotates numbers and IPs
     max_open_orders: int = 10
+    # App Store / Play review: one customer phone that accepts a fixed code. Leave empty except during review.
+    review_phone: str = ""
+    review_code: str = ""
     session_ttl_days: int = 30
 
     commission_workshop: float = 0.15
@@ -52,6 +55,8 @@ class Settings(BaseSettings):
                 problems.append("use PostgreSQL in prod")
             if not self.cors_origins:
                 problems.append("TERBAS_CORS_ORIGINS must list allowed origins")
+            if self.review_phone and len(self.review_code) != 6:
+                problems.append("TERBAS_REVIEW_CODE must be 6 digits when TERBAS_REVIEW_PHONE is set")
             if problems:
                 raise ValueError("; ".join(problems))
         elif not self.secret_key:

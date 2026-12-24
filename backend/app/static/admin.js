@@ -109,6 +109,12 @@ const tabs = {
       await api("/admin/promotions", { body: f }); alert("انضاف");
     }));
   },
+  async reports() {
+    const rows = await api("/admin/reports");
+    view().append(table(rows, [["order_id", "الطلب"], ["from", "من"], ["reason", "السبب"], ["status", "الحالة"]],
+      async (r) => { await openChat(r.order_id); if (r.status === "open" && confirm("أقفل البلاغ؟")) {
+        await api(`/admin/reports/${r.id}/close`, { method: "POST" }); } }));
+  },
   async warranty() {
     const rows = await api("/admin/warranty-reviews");
     view().append(table(rows, [["order_id", "الطلب"], ["partner_id", "الشريك"],

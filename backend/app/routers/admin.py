@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import (
-    Area, Message, Order, Partner, Promotion, Redemption, Reward, ServiceDef, User, WarrantyReview,
+    Area, Message, Order, Partner, Promotion, Redemption, Report, Reward, ServiceDef, User, WarrantyReview,
 )
 from ..security import Principal, normalize_phone, require_admin
 
@@ -147,3 +147,20 @@ def warranty_reviews(db: Session = Depends(get_db)):
     return [{"order_id": w.order_id, "partner_id": w.partner_id, "needed_warranty": w.needed_warranty,
              "honored": w.honored, "comment": w.comment}
             for w in db.scalars(select(WarrantyReview).order_by(WarrantyReview.id.desc()).limit(200))]
+
+
+@router.get("/reports")
+def reports(db: Session = Depends(get_db)):
+    return [{"id": r.id, "order_id": r.order_id, "from": r.reporter_role, "reason": r.reason, "status": r.status,
+             "at": r.created_at.isoformat()}
+            for r in db.scalars(select(Report).order_by(Report.id.desc()).limit(200))]
+
+
+@router.post("/reports/{report_id}/close")
+def close_report(report_id: int, db: Session = Depends(get_db)):
+    r = db.get(Report, report_id)
+    if not r:
+        raise HTTPException(404, "غير موجود")
+    r.status = "closed"
+    db.commit()
+    return {"ok": True}

@@ -65,3 +65,17 @@ def test_admin_page_served_with_csp(client):
     assert r.status_code == 200 and "script-src 'self'" in r.headers["content-security-policy"]
     assert client.get("/admin/admin.js").status_code == 200
     assert client.get("/admin/../app/config.py").status_code == 404
+
+
+def test_review_login_only_for_configured_phone(client, monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "review_phone", "0500009999")
+    monkeypatch.setattr(get_settings(), "review_code", "246810")
+    n = len(ConsoleSms.outbox)
+    assert client.post("/api/v1/auth/otp/request", json={"phone": "0500009999"}).status_code == 200
+    assert len(ConsoleSms.outbox) == n  # no SMS for the review phone
+    assert client.post("/api/v1/auth/otp/verify", json={"phone": "0500009999", "code": "000000"}).status_code == 400
+    assert client.post("/api/v1/auth/otp/verify", json={"phone": "0500009999", "code": "246810"}).status_code == 200
+    # the fixed code never works as partner/admin or for other numbers
+    assert client.post("/api/v1/auth/otp/verify", json={"phone": "0500009999", "code": "246810", "role": "admin"}).status_code == 400
+    assert client.post("/api/v1/auth/otp/verify", json={"phone": "0500009998", "code": "246810"}).status_code == 400
