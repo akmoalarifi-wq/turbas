@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     secret_key: str = ""
     cors_origins: list[str] = []
     sms_provider: str = "console"  # console (dev only) | unifonic | taqnyat | msegat
+    sms_token: str = ""  # provider API token, from the environment only
+    sms_sender: str = ""  # registered sender name, e.g. Terbas
     payment_provider: str = "fake"  # fake (dev only) | moyasar | hyperpay | tap ...
     push_enabled: bool = False  # send real Expo pushes
     storage: str = "local"  # local (dev) | s3

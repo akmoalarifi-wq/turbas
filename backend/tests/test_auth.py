@@ -79,3 +79,22 @@ def test_review_login_only_for_configured_phone(client, monkeypatch):
     # the fixed code never works as partner/admin or for other numbers
     assert client.post("/api/v1/auth/otp/verify", json={"phone": "0500009999", "code": "246810", "role": "admin"}).status_code == 400
     assert client.post("/api/v1/auth/otp/verify", json={"phone": "0500009998", "code": "246810"}).status_code == 400
+
+
+def test_taqnyat_request_shape(monkeypatch):
+    import httpx
+    from app.sms import TaqnyatSms
+    seen = {}
+
+    class R:
+        status_code = 201
+
+    def fake_post(url, **kw):
+        seen.update(url=url, **kw)
+        return R()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    TaqnyatSms("tok", "Terbas").send("+966551234567", "hi")
+    assert seen["url"] == "https://api.taqnyat.sa/v1/messages"
+    assert seen["headers"]["Authorization"] == "Bearer tok"
+    assert seen["json"] == {"recipients": ["966551234567"], "body": "hi", "sender": "Terbas"}

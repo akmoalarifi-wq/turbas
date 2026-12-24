@@ -84,7 +84,10 @@ def request_otp(body: OtpRequest, request: Request, db: Session = Depends(get_db
         db.add(OtpChallenge(phone=phone, purpose=body.role, code_hash=hash_otp(phone, body.role, code), ip=ip,
                             expires_at=utcnow() + timedelta(seconds=s.otp_ttl_seconds)))
         db.commit()
-        get_sms().send(phone, f"رمز الدخول لترباس: {code}\nلا تشاركه مع أحد.")
+        try:
+            get_sms().send(phone, f"رمز الدخول لترباس: {code}\nلا تشاركه مع أحد.")
+        except RuntimeError:
+            raise HTTPException(503, "ما قدرنا نرسل الرمز، حاول بعد شوي")
     else:
         db.add(OtpChallenge(phone=phone, purpose=body.role, code_hash="-", ip=ip, used=True,
                             expires_at=utcnow()))
