@@ -1,50 +1,63 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { api, loadToken, saveToken, setSignedOutHandler } from "./api";
+import { api, loadSession, saveSession, setSignedOutHandler, type Role } from "./api";
 
 export type Me = {
   id: number; name: string; phone: string; points: number; tier: string; tier_name: string;
   annual_spend: number; has_car: boolean; next_at: number | null; bonus: number;
 };
+export type PartnerMe = { id: number; code: string; name: string; kind: string; area_id: number;
+  google_rating: number | null; app_rating: number | null; reviews: number };
 
 type Ctx = {
-  ready: boolean; me: Me | null; areaId: number | null; setAreaId: (id: number) => void;
-  refresh: () => Promise<void>; signIn: (token: string) => Promise<void>; signOut: () => Promise<void>;
+  ready: boolean; role: Role; me: Me | null; partner: PartnerMe | null;
+  areaId: number | null; setAreaId: (id: number) => void;
+  refresh: () => Promise<void>; signIn: (token: string, role: Role) => Promise<void>; signOut: () => Promise<void>;
 };
 
 const AuthCtx = createContext<Ctx>(null as unknown as Ctx);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [ready, setReady] = useState(false);
+  const [role, setRole] = useState<Role>("customer");
   const [me, setMe] = useState<Me | null>(null);
+  const [partner, setPartner] = useState<PartnerMe | null>(null);
   const [areaId, setAreaId] = useState<number | null>(null);
 
-  const refresh = useCallback(async () => {
+  const load = useCallback(async (r: Role) => {
     try {
-      setMe(await api<Me>("/me"));
+      if (r === "partner") { setPartner(await api<PartnerMe>("/partner/me")); setMe(null); }
+      else { setMe(await api<Me>("/me")); setPartner(null); }
     } catch {
-      setMe(null);
+      setMe(null); setPartner(null);
     }
   }, []);
 
   useEffect(() => {
-    setSignedOutHandler(() => setMe(null));
+    setSignedOutHandler(() => { setMe(null); setPartner(null); });
     (async () => {
-      if (await loadToken()) await refresh();
+      const s = await loadSession();
+      setRole(s.role);
+      if (s.token) await load(s.role);
       setReady(true);
     })();
-  }, [refresh]);
+  }, [load]);
 
-  const signIn = async (t: string) => {
-    await saveToken(t);
-    await refresh();
+  const signIn = async (t: string, r: Role) => {
+    await saveSession(t, r);
+    setRole(r);
+    await load(r);
   };
   const signOut = async () => {
     try { await api("/auth/logout", { method: "POST" }); } catch {}
-    await saveToken(null);
-    setMe(null);
+    await saveSession(null);
+    setMe(null); setPartner(null);
   };
 
-  return <AuthCtx.Provider value={{ ready, me, areaId, setAreaId, refresh, signIn, signOut }}>{children}</AuthCtx.Provider>;
+  return (
+    <AuthCtx.Provider value={{ ready, role, me, partner, areaId, setAreaId, refresh: () => load(role), signIn, signOut }}>
+      {children}
+    </AuthCtx.Provider>
+  );
 }
 
 export const useAuth = () => useContext(AuthCtx);

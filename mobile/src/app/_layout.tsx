@@ -25,6 +25,9 @@ export default function RootLayout() {
         <Stack.Screen name="order/[id]" options={{ title: "الطلب" }} />
         <Stack.Screen name="orders" options={{ title: "طلباتي" }} />
         <Stack.Screen name="account" options={{ title: "حسابي" }} />
+        <Stack.Screen name="partner/index" options={{ title: "لوحة الشريك", headerBackVisible: false }} />
+        <Stack.Screen name="partner/offers" options={{ title: "أسعار خدماتي" }} />
+        <Stack.Screen name="partner/products" options={{ title: "منتجاتي" }} />
       </Stack>
     </AuthProvider>
   );

@@ -3,18 +3,26 @@ import * as SecureStore from "expo-secure-store";
 // Set EXPO_PUBLIC_API_URL per build (e.g. https://api.terbas.sa). Must be https outside local dev.
 export const API_URL = (process.env.EXPO_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
 const TOKEN_KEY = "terbas_session";
+const ROLE_KEY = "terbas_role";
 
+export type Role = "customer" | "partner";
 let token: string | null = null;
 let onSignedOut: (() => void) | null = null;
 
-export async function loadToken() {
+export async function loadSession(): Promise<{ token: string | null; role: Role }> {
   token = await SecureStore.getItemAsync(TOKEN_KEY);
-  return token;
+  const role = ((await SecureStore.getItemAsync(ROLE_KEY)) as Role) || "customer";
+  return { token, role };
 }
-export async function saveToken(t: string | null) {
+export async function saveSession(t: string | null, role: Role = "customer") {
   token = t;
-  if (t) await SecureStore.setItemAsync(TOKEN_KEY, t);
-  else await SecureStore.deleteItemAsync(TOKEN_KEY);
+  if (t) {
+    await SecureStore.setItemAsync(TOKEN_KEY, t);
+    await SecureStore.setItemAsync(ROLE_KEY, role);
+  } else {
+    await SecureStore.deleteItemAsync(TOKEN_KEY);
+    await SecureStore.deleteItemAsync(ROLE_KEY);
+  }
 }
 export function setSignedOutHandler(fn: () => void) {
   onSignedOut = fn;
@@ -43,7 +51,7 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && token) {
-    await saveToken(null);
+    await saveSession(null);
     onSignedOut?.();
   }
   if (!res.ok) {

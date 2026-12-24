@@ -2,11 +2,13 @@ import { useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import { FlatList, Linking, View } from "react-native";
 import { api, sar, STATUS } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
 import { Button, C, Card, Chip, ErrorText, Input, Loading, Screen, T } from "../../components/ui";
 
 type Order = { id: number; title: string; status: string; payment_status: string; total: number; car: string;
   provider_code: string; provider_map_url?: string; warranty_days: number; can_review: boolean;
-  can_review_warranty: boolean; points_discount: number };
+  can_review_warranty: boolean; points_discount: number; payment_method: string;
+  customer_name?: string; commission?: number; points_payout_from_terbas?: number };
 type Msg = { id: number; from: string; body: string; at: string };
 
 function Rate({ label, v, set }: { label: string; v: number; set: (n: number) => void }) {
@@ -20,6 +22,8 @@ function Rate({ label, v, set }: { label: string; v: number; set: (n: number) =>
 
 export default function OrderScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const { role } = useAuth();
+  const isPartner = role === "partner";
   const [o, setO] = useState<Order | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [text, setText] = useState("");
@@ -45,12 +49,18 @@ export default function OrderScreen() {
       <Card>
         <T bold>{o.title}</T>
         <T>{STATUS[o.status] ?? o.status} · {sar(o.total)}{o.points_discount ? " (بالنقاط)" : ""}</T>
-        <T muted>{o.car} · مقدم الخدمة {o.provider_code}</T>
+        <T muted>{o.car}{isPartner ? ` · العميل ${o.customer_name}` : ` · مقدم الخدمة ${o.provider_code}`}</T>
+        {isPartner && <T muted>العمولة {sar(o.commission ?? 0)}{o.points_payout_from_terbas ? ` · ترباس يدفع لك ${sar(o.points_payout_from_terbas)} عن النقاط` : ""} · الدفع {o.payment_status === "paid" ? "مستلم" : "غير مستلم"}</T>}
+        {isPartner && o.status === "pending_confirm" && <Button title="قبول الطلب" onPress={() => act(() => api(`/orders/${id}/confirm`, { body: {} }))} />}
+        {isPartner && o.status === "confirmed" && <Button title="بدأ الشغل" onPress={() => act(() => api(`/orders/${id}/start`, { method: "POST" }))} />}
+        {isPartner && ["confirmed", "in_progress"].includes(o.status) && <Button title="تم التسليم" onPress={() => act(() => api(`/orders/${id}/deliver`, { method: "POST" }))} />}
+        {isPartner && o.payment_method === "cash" && o.payment_status === "unpaid" && o.status !== "cancelled" &&
+          <Button kind="ghost" title="استلمت المبلغ كاش" onPress={() => act(() => api(`/orders/${id}/cash-received`, { method: "POST" }))} />}
         {!!o.provider_map_url && <Button kind="ghost" title="الموقع على الخريطة" onPress={() => Linking.openURL(o.provider_map_url!)} />}
         {["pending_confirm", "confirmed"].includes(o.status) &&
           <Button kind="ghost" title="إلغاء الطلب" onPress={() => act(() => api(`/orders/${id}/cancel`, { body: {} }))} />}
       </Card>
-      {o.can_review && (
+      {!isPartner && o.can_review && (
         <Card>
           <T bold>قيّم الخدمة</T>
           <Rate label="التعامل" v={r.dealing} set={(n) => setR({ ...r, dealing: n })} />
@@ -60,7 +70,7 @@ export default function OrderScreen() {
             onPress={() => act(() => api(`/orders/${id}/review`, { body: r }))} />
         </Card>
       )}
-      {o.can_review_warranty && (
+      {!isPartner && o.can_review_warranty && (
         <Card>
           <T bold>خلصت مدة الضمان. احتجت الورشة خلالها؟</T>
           <Button kind="ghost" title="ما احتجت" onPress={() => act(() => api(`/orders/${id}/warranty-review`, { body: { needed_warranty: false } }))} />
@@ -71,8 +81,8 @@ export default function OrderScreen() {
       <T bold>المحادثة</T>
       <FlatList data={msgs} keyExtractor={(m) => String(m.id)} style={{ flex: 1 }}
         renderItem={({ item: m }) => (
-          <View style={{ alignSelf: m.from === "customer" ? "flex-start" : "flex-end", maxWidth: "80%",
-            backgroundColor: m.from === "customer" ? "#DCEBF5" : "#fff", borderRadius: 10, padding: 8, marginVertical: 3,
+          <View style={{ alignSelf: m.from === role ? "flex-start" : "flex-end", maxWidth: "80%",
+            backgroundColor: m.from === role ? "#DCEBF5" : "#fff", borderRadius: 10, padding: 8, marginVertical: 3,
             borderWidth: 1, borderColor: C.border }}>
             <T>{m.body}</T>
           </View>
