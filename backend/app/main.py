@@ -48,6 +48,20 @@ def create_app() -> FastAPI:
             "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
         return resp
 
+    if s.storage == "local":
+        import re as _re
+
+        @app.get("/media/{key}", include_in_schema=False)
+        def media(key: str):
+            if not _re.fullmatch(r"[0-9a-f]{32}\.(jpg|png|webp)", key):
+                raise HTTPException(404)
+            path = Path(s.media_dir) / key
+            if not path.is_file():
+                raise HTTPException(404)
+            resp = FileResponse(path)
+            resp.headers["Content-Security-Policy"] = "default-src 'none'"
+            return resp
+
     @app.get("/privacy", include_in_schema=False)
     def privacy():
         resp = FileResponse(static / "privacy.html")

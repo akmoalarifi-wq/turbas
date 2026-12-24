@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { FlatList, ScrollView, View } from "react-native";
-import { api, sar } from "../../lib/api";
+import * as ImagePicker from "expo-image-picker";
+import { Image } from "react-native";
+import { api, mediaUrl, sar, uploadImage } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Button, Card, Chip, ErrorText, Input, T } from "../../components/ui";
 
-type Product = { id: number; kind: string; name: string; brand: string; price: number; stock: number; active: boolean };
+type Product = { id: number; kind: string; name: string; brand: string; price: number; stock: number; active: boolean; image_url?: string | null };
 type Ref = { tire_brands: string[]; battery_brands: string[]; oil_brands: string[]; oil_viscosities: string[];
   tire_sizes: string[]; battery_ah: number[] };
 
@@ -72,10 +74,18 @@ export default function PartnerProducts() {
     <FlatList contentContainerStyle={{ padding: 16 }} data={rows.filter((r) => r.active)} keyExtractor={(r) => String(r.id)}
       ListHeaderComponent={<Button title="أضف منتج" onPress={() => setForm({ ...EMPTY })} />}
       ListEmptyComponent={<T muted>ما أضفت منتجات للحين</T>}
+      ListFooterComponent={<ErrorText msg={err} />}
       renderItem={({ item }) => (
         <Card>
           <T bold>{item.name} · {sar(item.price)}</T>
+          {!!item.image_url && <Image source={{ uri: mediaUrl(item.image_url)! }} style={{ width: 90, height: 90, borderRadius: 8, alignSelf: "flex-end" }} />}
           <T muted>{item.brand} · المتوفر {item.stock}</T>
+          <Button kind="ghost" title={item.image_url ? "غيّر الصورة" : "أضف صورة"} onPress={async () => {
+            const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.7, allowsEditing: true, aspect: [1, 1] });
+            if (r.canceled) return;
+            try { await uploadImage(`/partner/products/${item.id}/image`, r.assets[0].uri, r.assets[0].mimeType ?? "image/jpeg"); load(); }
+            catch (e: any) { setErr(e.message); }
+          }} />
           <Button kind="ghost" title="إيقاف" onPress={async () => { await api(`/partner/products/${item.id}`, { method: "DELETE" }); load(); }} />
         </Card>
       )} />

@@ -67,3 +67,15 @@ export const STATUS: Record<string, string> = {
   pending_confirm: "بانتظار التأكيد", confirmed: "مؤكد", in_progress: "قيد التنفيذ", delivered: "تم التسليم",
   cancelled: "ملغي",
 };
+
+export async function uploadImage(path: string, uri: string, mime = "image/jpeg") {
+  const form = new FormData();
+  form.append("file", { uri, name: "photo.jpg", type: mime } as unknown as Blob);
+  const res = await fetch(`${API_URL}/api/v1${path}`, {
+    method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, typeof data?.detail === "string" ? data.detail : "ما انرفعت الصورة");
+  return data as { image_url: string };
+}
+export const mediaUrl = (u: string | null | undefined) => (u ? (u.startsWith("http") ? u : API_URL + u) : null);

@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     sms_provider: str = "console"  # console (dev only) | unifonic | taqnyat | msegat
     payment_provider: str = "fake"  # fake (dev only) | moyasar | hyperpay | tap ...
     push_enabled: bool = False  # send real Expo pushes
+    storage: str = "local"  # local (dev) | s3
+    media_dir: str = "./media"
 
     otp_ttl_seconds: int = 300
     otp_max_attempts: int = 5

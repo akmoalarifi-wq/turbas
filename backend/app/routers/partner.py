@@ -1,7 +1,7 @@
 """Partner dashboard: own prices, own products, own numbers. A partner can only touch its own rows."""
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -10,6 +10,7 @@ from ..db import get_db
 from ..models import Offer, Order, Partner, Product, Redemption, ServiceDef
 from ..security import Principal, require_partner
 from ..services import partner_ratings
+from ..storage import MAX_BYTES, get_storage, sniff
 
 router = APIRouter(prefix="/partner", tags=["partner"])
 
@@ -109,8 +110,10 @@ def remove_offer(offer_id: int, p: Principal = Depends(require_partner), db: Ses
 
 @router.get("/products")
 def my_products(p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    st = get_storage()
     return [{"id": x.id, "kind": x.kind, "name": x.name, "brand": x.brand, "price": x.price, "stock": x.stock,
-             "active": x.active} for x in db.scalars(select(Product).where(Product.partner_id == p.id))]
+             "active": x.active, "image_url": st.url(x.image_key) if x.image_key else None}
+            for x in db.scalars(select(Product).where(Product.partner_id == p.id))]
 
 
 @router.post("/products", status_code=201)
@@ -162,3 +165,19 @@ def stats(p: Principal = Depends(require_partner), db: Session = Depends(get_db)
             "sales": round(sales, 2), "commission": round(commission, 2),
             "points_payouts_from_terbas": round(payouts, 2),
             "net": round(sales - commission + payouts, 2)}
+
+
+@router.post("/products/{product_id}/image")
+async def upload_image(product_id: int, file: UploadFile, p: Principal = Depends(require_partner),
+                       db: Session = Depends(get_db)):
+    x = _own_product(db, p, product_id)
+    data = await file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "الصورة أكبر من 2 ميجا")
+    ext = sniff(data)
+    if not ext:
+        raise HTTPException(415, "الصورة لازم تكون JPG أو PNG أو WEBP")
+    st = get_storage()
+    x.image_key = st.put(data, ext)
+    db.commit()
+    return {"image_url": st.url(x.image_key)}

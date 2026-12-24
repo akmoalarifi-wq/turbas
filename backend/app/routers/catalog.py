@@ -13,6 +13,7 @@ from ..models import (
 )
 from ..security import Principal, current_principal
 from ..services import area_names, partner_ratings, public_partner
+from ..storage import get_storage
 
 router = APIRouter(tags=["catalog"])
 
@@ -162,6 +163,7 @@ def products(
         "tire_size": f"{pr.tire_width}/{pr.tire_aspect}R{pr.tire_rim}" if pr.tire_width else None,
         "battery_ah": pr.battery_ah, "viscosity": pr.viscosity, "volume_l": pr.volume_l,
         "in_stock": pr.stock > 0, "provider": public_partner(p, names, ratings),
+        "image_url": get_storage().url(pr.image_key) if pr.image_key else None,
     } for pr, p in rows]
     return _sort_rows(out, sort)[:limit]
 

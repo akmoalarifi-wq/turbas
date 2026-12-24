@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { api, loadSession, saveSession, setSignedOutHandler, type Role } from "./api";
+import { registerForPush } from "./push";
 
 export type Me = {
   id: number; name: string; phone: string; points: number; tier: string; tier_name: string;
@@ -37,7 +38,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (async () => {
       const s = await loadSession();
       setRole(s.role);
-      if (s.token) await load(s.role);
+      if (s.token) { await load(s.role); registerForPush(); }
       setReady(true);
     })();
   }, [load]);
@@ -46,6 +47,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await saveSession(t, r);
     setRole(r);
     await load(r);
+    registerForPush();
   };
   const signOut = async () => {
     try { await api("/auth/logout", { method: "POST" }); } catch {}

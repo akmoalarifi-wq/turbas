@@ -165,6 +165,7 @@ class Product(Base):
     fits_model_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_models.id"), nullable=True)
     fits_generation_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_generations.id"), nullable=True)
     stock: Mapped[int] = mapped_column(Integer, default=0)
+    image_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
     __table_args__ = (

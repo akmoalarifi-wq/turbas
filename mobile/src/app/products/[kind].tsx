@@ -1,14 +1,14 @@
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
-import { FlatList, ScrollView, View } from "react-native";
-import { api, sar } from "../../lib/api";
+import { FlatList, Image, ScrollView, View } from "react-native";
+import { api, mediaUrl, sar } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Card, Chip, ErrorText, Input, Loading, Screen, T } from "../../components/ui";
 import { ProviderLine, type Provider } from "../../components/provider";
 
 const TITLES: Record<string, string> = { parts: "قطع غيار", tires: "كفرات", batteries: "بطاريات", oils: "زيوت" };
 type Product = { id: number; name: string; brand: string; grade: string; price: number; warranty_days: number;
-  tire_size: string | null; battery_ah: number | null; viscosity: string | null; provider: Provider };
+  tire_size: string | null; battery_ah: number | null; viscosity: string | null; image_url: string | null; provider: Provider };
 type Ref = { tire_brands: string[]; battery_brands: string[]; oil_brands: string[]; oil_viscosities: string[];
   tire_sizes: string[]; battery_ah: number[] };
 type Car = { id: number; brand_id: number; model_id: number; generation_id: number | null };
@@ -66,8 +66,9 @@ export default function Products() {
           ListEmptyComponent={<T muted>ما لقينا منتجات بهالفلاتر</T>}
           renderItem={({ item: p }) => (
             <Card onPress={() => router.push({ pathname: "/order/new", params: { product_id: p.id, title: p.name, price: p.price } })}>
-              <View style={{ flexDirection: "row-reverse", justifyContent: "space-between" }}>
-                <T bold>{p.name}</T><T bold>{sar(p.price)}</T>
+              <View style={{ flexDirection: "row-reverse", justifyContent: "space-between", alignItems: "center" }}>
+                {!!p.image_url && <Image source={{ uri: mediaUrl(p.image_url)! }} style={{ width: 64, height: 64, borderRadius: 8, marginLeft: 8 }} />}
+                <View style={{ flex: 1 }}><T bold>{p.name}</T></View><T bold>{sar(p.price)}</T>
               </View>
               <T muted>{[p.brand, p.grade, p.tire_size, p.battery_ah && `${p.battery_ah} أمبير`, p.viscosity,
                 p.warranty_days ? `ضمان ${p.warranty_days} يوم` : null].filter(Boolean).join(" · ")}</T>

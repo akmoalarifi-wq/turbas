@@ -39,3 +39,9 @@ def login(c, phone, role="customer", name="عبدالرحمن"):
     r = c.post("/api/v1/auth/otp/verify", json={"phone": phone, "role": role, "code": last_code(), "name": name})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['token']}"}
+
+
+@pytest.fixture(autouse=True)
+def _media(tmp_path, monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "media_dir", str(tmp_path / "media"))
