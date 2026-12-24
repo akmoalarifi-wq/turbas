@@ -1,0 +1,85 @@
+import { router, useLocalSearchParams } from "expo-router";
+import { useEffect, useState } from "react";
+import { ScrollView, View } from "react-native";
+import { api, sar } from "../../lib/api";
+import { Button, Card, Chip, ErrorText, Screen, T, Title } from "../../components/ui";
+
+const DELIVERY = [["pickup", "استلام من المحل", 0], ["to_workshop", "توصيل للورشة", 25], ["to_customer", "توصيل لموقعي", 35]] as const;
+const PAY = [["cash", "كاش", true], ["apple_pay", "Apple Pay", false], ["tamara", "تمارا", false], ["tabby", "تابي", false]] as const;
+
+type Reward = { reward_id: number; service_def_id: number; service_name: string; points_cost: number; affordable: boolean };
+
+export default function NewOrder() {
+  const p = useLocalSearchParams<{ offer_id?: string; product_id?: string; title: string; price: string }>();
+  const isProduct = !!p.product_id;
+  const price = Number(p.price);
+  const [carId, setCarId] = useState<number | null>(null);
+  const [qty, setQty] = useState(isProduct ? 1 : 1);
+  const [delivery, setDelivery] = useState<string>("pickup");
+  const [pay, setPay] = useState("cash");
+  const [reward, setReward] = useState<Reward | null>(null);
+  const [usePoints, setUsePoints] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    api<{ id: number }[]>("/me/cars").then(async (cars) => {
+      const id = cars[0]?.id ?? null;
+      setCarId(id);
+      if (id && !isProduct) {
+        const rs = await api<Reward[]>("/me/rewards", { query: { car_id: id } });
+        setReward(rs.find((r) => r.service_name === p.title) ?? null);
+      }
+    });
+  }, []);
+
+  const fee = isProduct ? (DELIVERY.find((d) => d[0] === delivery)?.[2] ?? 0) : 0;
+  const total = usePoints ? 0 : price * qty + fee;
+
+  const submit = async () => {
+    setBusy(true); setErr(null);
+    try {
+      const o = await api<{ id: number }>("/orders", { body: {
+        offer_id: p.offer_id ? Number(p.offer_id) : undefined, product_id: isProduct ? Number(p.product_id) : undefined,
+        car_id: carId, quantity: qty, delivery_option: isProduct ? delivery : "pickup", payment_method: pay,
+        use_points: usePoints } });
+      router.replace({ pathname: "/order/[id]", params: { id: o.id } });
+    } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
+  };
+
+  return (
+    <Screen>
+      <ScrollView>
+        <Title>{p.title}</Title>
+        <Card><T>السعر: {sar(price)}{isProduct ? " للحبة" : " أجرة يد"}</T></Card>
+        {isProduct && (
+          <>
+            <T bold>الكمية</T>
+            <View style={{ flexDirection: "row" }}>
+              {[1, 2, 4].map((n) => <Chip key={n} label={`${n}`} on={qty === n} onPress={() => setQty(n)} />)}
+            </View>
+            <T bold>التوصيل</T>
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {DELIVERY.map(([k, label, f]) => <Chip key={k} label={f ? `${label} (+${f})` : label} on={delivery === k} onPress={() => setDelivery(k)} />)}
+            </View>
+          </>
+        )}
+        {reward && (
+          <Card>
+            <T bold>استبدل نقاطك</T>
+            <T muted>أجرة اليد مجاناً مقابل {reward.points_cost} نقطة</T>
+            <Chip label={usePoints ? "مستخدم" : reward.affordable ? "استخدم النقاط" : "نقاطك ما تكفي"} on={usePoints}
+              onPress={() => reward.affordable && setUsePoints(!usePoints)} />
+          </Card>
+        )}
+        <T bold>طريقة الدفع</T>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {PAY.map(([k, label, ready]) => <Chip key={k} label={ready ? label : `${label} (قريباً)`} on={pay === k} onPress={() => ready && setPay(k)} />)}
+        </View>
+        <Card><T bold>الإجمالي: {sar(total)}</T><T muted>اسم الورشة ورقمها ما يظهرون، والتواصل يكون بالمحادثة داخل التطبيق</T></Card>
+        <ErrorText msg={err} />
+        <Button title="أرسل الطلب" onPress={submit} busy={busy} disabled={!carId} />
+      </ScrollView>
+    </Screen>
+  );
+}

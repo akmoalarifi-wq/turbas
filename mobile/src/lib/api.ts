@@ -1,0 +1,61 @@
+import * as SecureStore from "expo-secure-store";
+
+// Set EXPO_PUBLIC_API_URL per build (e.g. https://api.terbas.sa). Must be https outside local dev.
+export const API_URL = (process.env.EXPO_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
+const TOKEN_KEY = "terbas_session";
+
+let token: string | null = null;
+let onSignedOut: (() => void) | null = null;
+
+export async function loadToken() {
+  token = await SecureStore.getItemAsync(TOKEN_KEY);
+  return token;
+}
+export async function saveToken(t: string | null) {
+  token = t;
+  if (t) await SecureStore.setItemAsync(TOKEN_KEY, t);
+  else await SecureStore.deleteItemAsync(TOKEN_KEY);
+}
+export function setSignedOutHandler(fn: () => void) {
+  onSignedOut = fn;
+}
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+type Query = Record<string, string | number | boolean | undefined | null>;
+
+export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; query?: Query } = {}): Promise<T> {
+  const qs = opts.query
+    ? "?" + Object.entries(opts.query).filter(([, v]) => v !== undefined && v !== null && v !== "")
+        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&")
+    : "";
+  const res = await fetch(`${API_URL}/api/v1${path}${qs}`, {
+    method: opts.method ?? (opts.body ? "POST" : "GET"),
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && token) {
+    await saveToken(null);
+    onSignedOut?.();
+  }
+  if (!res.ok) {
+    const detail = typeof data?.detail === "string" ? data.detail : "صار خطأ، حاول مرة ثانية";
+    throw new ApiError(res.status, detail);
+  }
+  return data as T;
+}
+
+export const sar = (n: number) => `${Number(n).toLocaleString("ar-SA")} ريال`;
+export const FUELS: Record<string, string> = { petrol: "بنزين", diesel: "ديزل", hybrid: "هايبرد", electric: "كهرباء" };
+export const STATUS: Record<string, string> = {
+  pending_confirm: "بانتظار التأكيد", confirmed: "مؤكد", in_progress: "قيد التنفيذ", delivered: "تم التسليم",
+  cancelled: "ملغي",
+};

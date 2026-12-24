@@ -1,0 +1,91 @@
+import { useLocalSearchParams } from "expo-router";
+import { useCallback, useEffect, useState } from "react";
+import { FlatList, Linking, View } from "react-native";
+import { api, sar, STATUS } from "../../lib/api";
+import { Button, C, Card, Chip, ErrorText, Input, Loading, Screen, T } from "../../components/ui";
+
+type Order = { id: number; title: string; status: string; payment_status: string; total: number; car: string;
+  provider_code: string; provider_map_url?: string; warranty_days: number; can_review: boolean;
+  can_review_warranty: boolean; points_discount: number };
+type Msg = { id: number; from: string; body: string; at: string };
+
+function Rate({ label, v, set }: { label: string; v: number; set: (n: number) => void }) {
+  return (
+    <View style={{ flexDirection: "row-reverse", alignItems: "center", flexWrap: "wrap" }}>
+      <T>{label}: </T>
+      {[1, 2, 3, 4, 5].map((n) => <Chip key={n} label={"★".repeat(n)} on={v === n} onPress={() => set(n)} />)}
+    </View>
+  );
+}
+
+export default function OrderScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const [o, setO] = useState<Order | null>(null);
+  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [text, setText] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [r, setR] = useState({ dealing: 0, quality: 0, timeliness: 0 });
+
+  const load = useCallback(async () => {
+    try {
+      setO(await api<Order>(`/orders/${id}`));
+      setMsgs(await api<Msg[]>(`/orders/${id}/messages`));
+    } catch (e: any) { setErr(e.message); }
+  }, [id]);
+  useEffect(() => { load(); const t = setInterval(load, 10000); return () => clearInterval(t); }, [load]);
+
+  const act = async (fn: () => Promise<unknown>) => {
+    setErr(null);
+    try { await fn(); await load(); } catch (e: any) { setErr(e.message); }
+  };
+
+  if (!o) return <Loading />;
+  return (
+    <Screen>
+      <Card>
+        <T bold>{o.title}</T>
+        <T>{STATUS[o.status] ?? o.status} · {sar(o.total)}{o.points_discount ? " (بالنقاط)" : ""}</T>
+        <T muted>{o.car} · مقدم الخدمة {o.provider_code}</T>
+        {!!o.provider_map_url && <Button kind="ghost" title="الموقع على الخريطة" onPress={() => Linking.openURL(o.provider_map_url!)} />}
+        {["pending_confirm", "confirmed"].includes(o.status) &&
+          <Button kind="ghost" title="إلغاء الطلب" onPress={() => act(() => api(`/orders/${id}/cancel`, { body: {} }))} />}
+      </Card>
+      {o.can_review && (
+        <Card>
+          <T bold>قيّم الخدمة</T>
+          <Rate label="التعامل" v={r.dealing} set={(n) => setR({ ...r, dealing: n })} />
+          <Rate label="جودة الشغل" v={r.quality} set={(n) => setR({ ...r, quality: n })} />
+          <Rate label="الالتزام بالمدة" v={r.timeliness} set={(n) => setR({ ...r, timeliness: n })} />
+          <Button title="أرسل التقييم" disabled={!r.dealing || !r.quality || !r.timeliness}
+            onPress={() => act(() => api(`/orders/${id}/review`, { body: r }))} />
+        </Card>
+      )}
+      {o.can_review_warranty && (
+        <Card>
+          <T bold>خلصت مدة الضمان. احتجت الورشة خلالها؟</T>
+          <Button kind="ghost" title="ما احتجت" onPress={() => act(() => api(`/orders/${id}/warranty-review`, { body: { needed_warranty: false } }))} />
+          <Button kind="ghost" title="احتجت والتزموا" onPress={() => act(() => api(`/orders/${id}/warranty-review`, { body: { needed_warranty: true, honored: true } }))} />
+          <Button kind="danger" title="احتجت وماطلوا" onPress={() => act(() => api(`/orders/${id}/warranty-review`, { body: { needed_warranty: true, honored: false } }))} />
+        </Card>
+      )}
+      <T bold>المحادثة</T>
+      <FlatList data={msgs} keyExtractor={(m) => String(m.id)} style={{ flex: 1 }}
+        renderItem={({ item: m }) => (
+          <View style={{ alignSelf: m.from === "customer" ? "flex-start" : "flex-end", maxWidth: "80%",
+            backgroundColor: m.from === "customer" ? "#DCEBF5" : "#fff", borderRadius: 10, padding: 8, marginVertical: 3,
+            borderWidth: 1, borderColor: C.border }}>
+            <T>{m.body}</T>
+          </View>
+        )} />
+      <ErrorText msg={err} />
+      {o.status !== "cancelled" && (
+        <View style={{ flexDirection: "row-reverse", alignItems: "center" }}>
+          <Input style={{ flex: 1 }} placeholder="اكتب رسالة" value={text} onChangeText={setText} maxLength={1000} />
+          <Button title="إرسال" disabled={!text.trim()} onPress={() => act(async () => {
+            await api(`/orders/${id}/messages`, { body: { body: text } }); setText("");
+          })} />
+        </View>
+      )}
+    </Screen>
+  );
+}
