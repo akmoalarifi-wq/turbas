@@ -12,7 +12,7 @@ from .. import push
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
-    Car, Message, Offer, Order, Partner, PointsEntry, Product, Redemption, Report, Review, ServiceDef, User,
+    Car, Message, Offer, Order, OrderAddon, Partner, PointsEntry, Product, Redemption, Report, Review, ServiceDef, User,
     WarrantyReview, utcnow,
 )
 from ..security import Principal, current_principal, require_customer, require_partner
@@ -66,6 +66,9 @@ def _view(db: Session, o: Order, role: str) -> dict:
         "delivered_at": o.delivered_at and o.delivered_at.isoformat(), "created_at": o.created_at.isoformat(),
         "cancel_reason": o.cancel_reason,
     }
+    d["addons"] = [{"id": a.id, "kind": a.kind, "title": a.title, "price": a.price, "reason": a.reason,
+                    "status": a.status} for a in db.scalars(select(OrderAddon).where(OrderAddon.order_id == o.id)
+                                                            .order_by(OrderAddon.id))]
     partner = db.get(Partner, o.partner_id)
     if role == "customer":
         d["provider_code"] = partner.code
@@ -358,3 +361,55 @@ def report(order_id: int, body: ReportIn, p: Principal = Depends(current_princip
     db.add(Report(order_id=o.id, reporter_role=p.role, reporter_id=p.id, reason=body.reason.strip()))
     db.commit()
     return {"ok": True}
+
+
+# ---------- add-ons: extra work/parts found during the job ----------
+class AddonIn(BaseModel):
+    kind: Literal["labor", "parts"]
+    title: str = Field(min_length=2, max_length=120)
+    price: float = Field(gt=0, le=100_000)
+    reason: str = Field(default="", max_length=500)
+
+
+def _recompute_total(o: Order) -> None:
+    o.total = round(o.labor_price + o.parts_price + o.delivery_fee - o.points_discount, 2)
+
+
+@router.post("/{order_id}/addons", status_code=201)
+def propose_addon(order_id: int, body: AddonIn, bg: BackgroundTasks, p: Principal = Depends(require_partner),
+                  db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    if o.status not in ("confirmed", "in_progress") or o.payment_status != "unpaid":
+        raise HTTPException(409, "الإضافة تكون قبل التسليم والدفع")
+    pending = db.scalar(select(func.count()).select_from(OrderAddon).where(
+        OrderAddon.order_id == o.id, OrderAddon.status == "pending"))
+    if pending >= 5:
+        raise HTTPException(429, "فيه إضافات تنتظر رد العميل")
+    a = OrderAddon(order_id=o.id, kind=body.kind, title=mask_contacts(body.title.strip()), price=round(body.price, 2),
+                   reason=mask_contacts(body.reason.strip()))
+    db.add(a)
+    db.commit()
+    _notify(bg, db, "customer", o.user_id, "الورشة تطلب إضافة على طلبك", f"{a.title}: {a.price} ريال", o.id)
+    return _view(db, o, "partner")
+
+
+@router.post("/{order_id}/addons/{addon_id}/{decision}")
+def decide_addon(order_id: int, addon_id: int, decision: Literal["accept", "reject"], bg: BackgroundTasks,
+                 p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    a = db.get(OrderAddon, addon_id)
+    if not a or a.order_id != o.id:
+        raise HTTPException(404, "غير موجود")
+    if a.status != "pending" or o.status == "cancelled" or o.payment_status != "unpaid":
+        raise HTTPException(409, "ما يمديك تغير هالإضافة الحين")
+    a.status, a.decided_at = ("accepted" if decision == "accept" else "rejected"), utcnow()
+    if a.status == "accepted":
+        if a.kind == "labor":
+            o.labor_price = round(o.labor_price + a.price, 2)
+        else:
+            o.parts_price = round(o.parts_price + a.price, 2)
+        _recompute_total(o)
+    db.commit()
+    _notify(bg, db, "partner", o.partner_id, "العميل " + ("وافق على" if a.status == "accepted" else "رفض") + " الإضافة",
+            a.title, o.id)
+    return _view(db, o, "customer")

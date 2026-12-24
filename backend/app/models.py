@@ -337,3 +337,19 @@ class Report(Base):
     reason: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(10), default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class OrderAddon(Base):
+    """Extra work or parts the partner finds during the job. Only added to the bill if the customer accepts."""
+    __tablename__ = "order_addons"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))  # labor | parts
+    title: Mapped[str] = mapped_column(String(120))
+    price: Mapped[float] = mapped_column(Float)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # pending | accepted | rejected
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (CheckConstraint("price > 0", name="addon_price_pos"),)

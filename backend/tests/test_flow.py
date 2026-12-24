@@ -200,3 +200,29 @@ def test_report_chat_abuse(client):
     assert client.post(f"/api/v1/orders/{oid}/report", headers=stranger, json={"reason": "xxx"}).status_code == 404
     admin = login(client, "0555555555", role="admin")
     assert client.get("/api/v1/admin/reports", headers=admin).json()[0]["order_id"] == oid
+
+
+def test_addons_flow(client):
+    cust = login(client, "0551230012")
+    car = _car(client, cust)
+    offer = _offer(client)[0]
+    oid = client.post("/api/v1/orders", headers=cust, json={"offer_id": offer["id"], "car_id": car}).json()["id"]
+    part = login(client, "0500000002", role="partner")
+    body = {"kind": "parts", "title": "هوبات أمامية", "price": 300, "reason": "الهوبات ممسوحة"}
+    assert client.post(f"/api/v1/orders/{oid}/addons", headers=part, json=body).status_code == 409  # not confirmed yet
+    client.post(f"/api/v1/orders/{oid}/confirm", headers=part)
+    a1 = client.post(f"/api/v1/orders/{oid}/addons", headers=part, json=body).json()["addons"][0]["id"]
+    a2 = client.post(f"/api/v1/orders/{oid}/addons", headers=part,
+                     json={"kind": "labor", "title": "خرط", "price": 80}).json()["addons"][1]["id"]
+    # partner can't accept its own addon; another customer can't see it
+    assert client.post(f"/api/v1/orders/{oid}/addons/{a1}/accept", headers=part).status_code == 403
+    other = login(client, "0551230013")
+    assert client.post(f"/api/v1/orders/{oid}/addons/{a1}/accept", headers=other).status_code == 404
+    r = client.post(f"/api/v1/orders/{oid}/addons/{a1}/accept", headers=cust).json()
+    assert r["total"] == offer["price"] + 300 and r["parts_price"] == 300
+    r = client.post(f"/api/v1/orders/{oid}/addons/{a2}/reject", headers=cust).json()
+    assert r["total"] == offer["price"] + 300
+    assert client.post(f"/api/v1/orders/{oid}/addons/{a1}/reject", headers=cust).status_code == 409  # already decided
+    for step in ("start", "deliver", "cash-received"):
+        client.post(f"/api/v1/orders/{oid}/{step}", headers=part)
+    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == int((offer["price"] + 300) // 10)

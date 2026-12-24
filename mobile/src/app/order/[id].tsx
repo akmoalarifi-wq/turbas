@@ -8,7 +8,10 @@ import { Button, C, Card, Chip, ErrorText, Input, Loading, Screen, T } from "../
 type Order = { id: number; title: string; status: string; payment_status: string; total: number; car: string;
   provider_code: string; provider_map_url?: string; warranty_days: number; can_review: boolean;
   can_review_warranty: boolean; points_discount: number; payment_method: string;
-  customer_name?: string; commission?: number; points_payout_from_terbas?: number; delivery_address?: string };
+  customer_name?: string; commission?: number; points_payout_from_terbas?: number; delivery_address?: string;
+  addons: Addon[] };
+type Addon = { id: number; kind: "labor" | "parts"; title: string; price: number; reason: string; status: string };
+const ADDON_STATUS: Record<string, string> = { pending: "تنتظر موافقتك", accepted: "موافق عليها", rejected: "مرفوضة" };
 type Msg = { id: number; from: string; body: string; at: string };
 
 function Rate({ label, v, set }: { label: string; v: number; set: (n: number) => void }) {
@@ -32,6 +35,8 @@ export default function OrderScreen() {
   const [reporting, setReporting] = useState(false);
   const [reason, setReason] = useState("");
   const [reported, setReported] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [addon, setAddon] = useState({ kind: "parts", title: "", price: "", reason: "" });
 
   const load = useCallback(async () => {
     try {
@@ -64,6 +69,40 @@ export default function OrderScreen() {
         {["pending_confirm", "confirmed"].includes(o.status) &&
           <Button kind="ghost" title="إلغاء الطلب" onPress={() => act(() => api(`/orders/${id}/cancel`, { body: {} }))} />}
       </Card>
+      {(o.addons.length > 0 || (isPartner && ["confirmed", "in_progress"].includes(o.status) && o.payment_status === "unpaid")) && (
+        <Card>
+          <T bold>إضافات على الطلب</T>
+          {o.addons.map((a) => (
+            <View key={a.id} style={{ marginVertical: 4 }}>
+              <T>{a.kind === "parts" ? "قطعة" : "شغل"}: {a.title} · {sar(a.price)}</T>
+              {!!a.reason && <T muted>{a.reason}</T>}
+              <T muted>{isPartner && a.status === "pending" ? "تنتظر موافقة العميل" : ADDON_STATUS[a.status]}</T>
+              {!isPartner && a.status === "pending" && (
+                <View style={{ flexDirection: "row-reverse" }}>
+                  <Button title="موافق" onPress={() => act(() => api(`/orders/${id}/addons/${a.id}/accept`, { method: "POST" }))} />
+                  <Button kind="ghost" title="رفض" onPress={() => act(() => api(`/orders/${id}/addons/${a.id}/reject`, { method: "POST" }))} />
+                </View>
+              )}
+            </View>
+          ))}
+          {isPartner && ["confirmed", "in_progress"].includes(o.status) && o.payment_status === "unpaid" && (adding ? (
+            <View>
+              <View style={{ flexDirection: "row" }}>
+                <Chip label="قطعة" on={addon.kind === "parts"} onPress={() => setAddon({ ...addon, kind: "parts" })} />
+                <Chip label="شغل" on={addon.kind === "labor"} onPress={() => setAddon({ ...addon, kind: "labor" })} />
+              </View>
+              <Input placeholder="وش الإضافة؟" value={addon.title} onChangeText={(v) => setAddon({ ...addon, title: v })} maxLength={120} />
+              <Input placeholder="السعر (ريال)" keyboardType="decimal-pad" value={addon.price} onChangeText={(v) => setAddon({ ...addon, price: v })} />
+              <Input placeholder="ليش تحتاجها؟" value={addon.reason} onChangeText={(v) => setAddon({ ...addon, reason: v })} maxLength={500} />
+              <Button title="أرسلها للعميل" disabled={addon.title.trim().length < 2 || !(Number(addon.price) > 0)}
+                onPress={() => act(async () => {
+                  await api(`/orders/${id}/addons`, { body: { ...addon, price: Number(addon.price) } });
+                  setAdding(false); setAddon({ kind: "parts", title: "", price: "", reason: "" });
+                })} />
+            </View>
+          ) : <Button kind="ghost" title="أضف قطعة أو شغل زيادة" onPress={() => setAdding(true)} />)}
+        </Card>
+      )}
       {!isPartner && o.can_review && (
         <Card>
           <T bold>قيّم الخدمة</T>
