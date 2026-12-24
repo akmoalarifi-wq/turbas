@@ -48,6 +48,12 @@ def create_app() -> FastAPI:
             "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
         return resp
 
+    @app.get("/privacy", include_in_schema=False)
+    def privacy():
+        resp = FileResponse(static / "privacy.html")
+        resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; frame-ancestors 'none'"
+        return resp
+
     @app.get("/api/health")
     def health():
         return {"ok": True, "service": "terbas", "version": "2.0.0"}

@@ -8,7 +8,10 @@
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": false,
-      "bundleIdentifier": "sa.terbas.app"
+      "bundleIdentifier": "sa.terbas.app",
+      "config": {
+        "usesNonExemptEncryption": false
+      }
     },
     "android": {
       "adaptiveIcon": {
@@ -18,7 +21,11 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "sa.terbas.app"
+      "package": "sa.terbas.app",
+      "permissions": [],
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -31,6 +38,7 @@
     "extra": {
       "supportsRTL": true,
       "forcesRTL": true
-    }
+    },
+    "description": "ترباس يربطك بورش ومحلات قطع الغيار في المنطقة الصناعية بأسعار واضحة وضمان."
   }
 }
