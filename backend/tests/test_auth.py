@@ -98,3 +98,10 @@ def test_taqnyat_request_shape(monkeypatch):
     assert seen["url"] == "https://api.taqnyat.sa/v1/messages"
     assert seen["headers"]["Authorization"] == "Bearer tok"
     assert seen["json"] == {"recipients": ["966551234567"], "body": "hi", "sender": "Terbas"}
+
+
+def test_public_site(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "ترباس" in r.text and "script-src" not in r.headers["content-security-policy"]
+    assert client.get("/site.css").status_code == 200
+    assert client.get("/privacy").status_code == 200

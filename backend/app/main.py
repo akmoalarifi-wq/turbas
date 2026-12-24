@@ -62,10 +62,23 @@ def create_app() -> FastAPI:
             resp.headers["Content-Security-Policy"] = "default-src 'none'"
             return resp
 
+    site_csp = "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+    @app.get("/", include_in_schema=False)
+    def home_page():
+        resp = FileResponse(static / "site" / "index.html")
+        resp.headers["Content-Security-Policy"] = site_csp
+        resp.headers["Cache-Control"] = "public, max-age=300"
+        return resp
+
+    @app.get("/site.css", include_in_schema=False)
+    def site_css():
+        return FileResponse(static / "site" / "site.css", media_type="text/css")
+
     @app.get("/privacy", include_in_schema=False)
     def privacy():
         resp = FileResponse(static / "privacy.html")
-        resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; frame-ancestors 'none'"
+        resp.headers["Content-Security-Policy"] = site_csp
         return resp
 
     @app.get("/api/health")
