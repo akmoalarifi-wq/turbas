@@ -27,10 +27,10 @@ def annual_spend(db: Session, user_id: int, exclude_order_id: int | None = None)
 def tier_for(spend: float) -> dict:
     s = get_settings()
     if spend >= s.tier_platinum_min:
-        return {"tier": "platinum", "name": "بلاتيني", "bonus": s.tier_platinum_bonus, "next_at": None}
+        return {"tier": "platinum", "tier_name": "بلاتيني", "bonus": s.tier_platinum_bonus, "next_at": None}
     if spend >= s.tier_silver_min:
-        return {"tier": "silver", "name": "فضي", "bonus": s.tier_silver_bonus, "next_at": s.tier_platinum_min}
-    return {"tier": "normal", "name": "عادي", "bonus": 0.0, "next_at": s.tier_silver_min}
+        return {"tier": "silver", "tier_name": "فضي", "bonus": s.tier_silver_bonus, "next_at": s.tier_platinum_min}
+    return {"tier": "normal", "tier_name": "عادي", "bonus": 0.0, "next_at": s.tier_silver_min}
 
 
 def points_balance(db: Session, user_id: int) -> int:

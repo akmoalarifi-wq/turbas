@@ -165,3 +165,9 @@ def test_account_deletion(client):
     client.post(f"/api/v1/orders/{oid}/cancel", headers=cust, json={})
     assert client.delete("/api/v1/me", headers=cust).status_code == 200
     assert client.get("/api/v1/me", headers=cust).status_code == 401
+
+
+def test_me_keeps_user_name(client):
+    h = login(client, "0551230008", name="سعد")
+    me = client.get("/api/v1/me", headers=h).json()
+    assert me["name"] == "سعد" and me["tier_name"] == "عادي"
