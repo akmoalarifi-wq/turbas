@@ -61,14 +61,19 @@ export default function CarSetup() {
           {gens.map((g) => <Chip key={g.id} label={g.label!} on={gen?.id === g.id} onPress={() => setGen(g)} />)}
         </View>
         <Input placeholder="سنة الصنع" keyboardType="number-pad" maxLength={4} value={year} onChangeText={setYear} />
-        <T bold>السلندرات</T>
-        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-          {[3, 4, 6, 8, 10, 12].map((n) => <Chip key={n} label={`${n}`} on={cyl === n} onPress={() => setCyl(n)} />)}
-        </View>
         <T bold>الوقود</T>
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-          {Object.entries(FUELS).map(([k, v]) => <Chip key={k} label={v} on={fuel === k} onPress={() => setFuel(k)} />)}
+          {Object.entries(FUELS).map(([k, v]) => <Chip key={k} label={v} on={fuel === k}
+            onPress={() => { setFuel(k); if (k === "electric") setCyl(0); else if (cyl === 0) setCyl(null); }} />)}
         </View>
+        {fuel !== "electric" && (
+          <>
+            <T bold>السلندرات</T>
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {[3, 4, 5, 6, 8, 10, 12].map((n) => <Chip key={n} label={`${n}`} on={cyl === n} onPress={() => setCyl(n)} />)}
+            </View>
+          </>
+        )}
         <Input placeholder="اللون" value={color} onChangeText={setColor} maxLength={30} />
         <ErrorText msg={err} />
         <Button title="حفظ" onPress={save} busy={busy} disabled={!brand || !model || !yearOk || cyl === null} />

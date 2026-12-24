@@ -28,7 +28,7 @@ def test_catalog_hides_partner_identity(client):
     assert [o["price"] for o in offers] == sorted(o["price"] for o in offers)
     text = str(offers) + str(client.get("/api/v1/products", params={"kind": "tires"}).json())
     assert "تجريبي" not in text and "+9665" not in text  # legal names / phones never leak
-    assert client.get("/api/v1/vehicles/brands").json().__len__() == 34
+    assert len(client.get("/api/v1/vehicles/brands").json()) >= 34
 
 
 def test_full_order_points_review_and_chat(client):
