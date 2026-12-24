@@ -211,7 +211,8 @@ class Order(Base):
     warranty_days: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(20), default="pending_confirm", index=True)
     payment_method: Mapped[str] = mapped_column(String(16), default="cash")
-    payment_status: Mapped[str] = mapped_column(String(16), default="unpaid")  # unpaid | paid | refunded
+    payment_status: Mapped[str] = mapped_column(String(16), default="unpaid")  # unpaid | paid | refund_pending | refunded
+    payment_reference: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     cancel_reason: Mapped[str] = mapped_column(String(200), default="")
     cancelled_by: Mapped[str] = mapped_column(String(10), default="")
     appointment_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -312,4 +313,13 @@ class AuthSession(Base):
     subject_id: Mapped[int] = mapped_column(Integer)
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class PushToken(Base):
+    __tablename__ = "push_tokens"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token: Mapped[str] = mapped_column(String(200), unique=True)
+    role: Mapped[str] = mapped_column(String(10))
+    subject_id: Mapped[int] = mapped_column(Integer, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

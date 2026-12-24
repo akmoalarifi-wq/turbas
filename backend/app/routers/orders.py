@@ -3,11 +3,12 @@ import math
 from datetime import datetime, timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .. import push
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
@@ -84,6 +85,16 @@ def _view(db: Session, o: Order, role: str) -> dict:
     return d
 
 
+STATUS_AR = {"confirmed": "تم قبول طلبك", "in_progress": "بدأ الشغل على طلبك", "delivered": "تم تسليم طلبك",
+             "cancelled": "انلغى الطلب"}
+
+
+def _notify(bg: BackgroundTasks, db: Session, role: str, subject_id: int, title: str, body: str, order_id: int):
+    tokens = push.tokens_for(db, role, subject_id)
+    if tokens:
+        bg.add_task(push.send, tokens, title, body, {"order_id": order_id})
+
+
 def _warranty_review_open(db: Session, o: Order) -> bool:
     if o.status != "delivered" or not o.delivered_at or o.warranty_days <= 0:
         return False
@@ -93,7 +104,8 @@ def _warranty_review_open(db: Session, o: Order) -> bool:
 
 
 @router.post("", status_code=201)
-def create_order(body: OrderIn, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
+def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(require_customer),
+                 db: Session = Depends(get_db)):
     s = get_settings()
     car = db.get(Car, body.car_id)
     if not car or car.user_id != p.id:
@@ -146,6 +158,7 @@ def create_order(body: OrderIn, p: Principal = Depends(require_customer), db: Se
         db.add(Redemption(user_id=p.id, reward_id=reward.id, order_id=o.id, points=reward.points_cost,
                           platform_payout=round(payout, 2)))
     db.commit()
+    _notify(bg, db, "partner", o.partner_id, "طلب جديد", f"#{o.id} · {o.title}", o.id)
     return _view(db, o, "customer")
 
 
@@ -176,7 +189,8 @@ class StepIn(BaseModel):
     appointment_at: datetime | None = None
 
 
-def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "StepIn | None") -> dict:
+def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "StepIn | None",
+                  bg: BackgroundTasks) -> dict:
     o = _load(db, order_id, p)
     allowed_from, to = TRANSITIONS[action]
     if o.status not in allowed_from:
@@ -188,24 +202,27 @@ def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "
         o.delivered_at = utcnow()
         award_points_if_due(db, o)
     db.commit()
+    _notify(bg, db, "customer", o.user_id, STATUS_AR[to], o.title, o.id)
     return _view(db, o, "partner")
 
 
 @router.post("/{order_id}/confirm")
-def confirm(order_id: int, body: StepIn | None = None, p: Principal = Depends(require_partner),
-            db: Session = Depends(get_db)):
-    return _partner_step(db, order_id, "confirm", p, body)
+def confirm(order_id: int, bg: BackgroundTasks, body: StepIn | None = None,
+            p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    return _partner_step(db, order_id, "confirm", p, body, bg)
 
 
 @router.post("/{order_id}/start")
-def start(order_id: int, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
-    return _partner_step(db, order_id, "start", p, None)
+def start(order_id: int, bg: BackgroundTasks, p: Principal = Depends(require_partner),
+          db: Session = Depends(get_db)):
+    return _partner_step(db, order_id, "start", p, None, bg)
 
 
 @router.post("/{order_id}/deliver")
-def deliver(order_id: int, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+def deliver(order_id: int, bg: BackgroundTasks, p: Principal = Depends(require_partner),
+            db: Session = Depends(get_db)):
     """"تم التسليم" — opens the review once the order is also paid."""
-    return _partner_step(db, order_id, "deliver", p, None)
+    return _partner_step(db, order_id, "deliver", p, None, bg)
 
 
 @router.post("/{order_id}/cash-received")
@@ -259,7 +276,7 @@ def messages(order_id: int, p: Principal = Depends(current_principal), db: Sessi
 
 
 @router.post("/{order_id}/messages", status_code=201)
-def send_message(order_id: int, body: MessageIn, p: Principal = Depends(current_principal),
+def send_message(order_id: int, body: MessageIn, bg: BackgroundTasks, p: Principal = Depends(current_principal),
                  db: Session = Depends(get_db)):
     o = _load(db, order_id, p)
     if o.status == "cancelled":
@@ -267,6 +284,10 @@ def send_message(order_id: int, body: MessageIn, p: Principal = Depends(current_
     m = Message(order_id=o.id, sender_role=p.role, body=mask_contacts(body.body.strip()))
     db.add(m)
     db.commit()
+    if p.role == "customer":
+        _notify(bg, db, "partner", o.partner_id, f"رسالة على طلب #{o.id}", m.body[:80], o.id)
+    else:
+        _notify(bg, db, "customer", o.user_id, "رسالة من مقدم الخدمة", m.body[:80], o.id)
     return {"id": m.id, "from": m.sender_role, "body": m.body, "at": m.created_at.isoformat()}
 
 

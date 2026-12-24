@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     secret_key: str = ""
     cors_origins: list[str] = []
     sms_provider: str = "console"  # console (dev only) | unifonic | taqnyat | msegat
+    payment_provider: str = "fake"  # fake (dev only) | moyasar | hyperpay | tap ...
+    push_enabled: bool = False  # send real Expo pushes
 
     otp_ttl_seconds: int = 300
     otp_max_attempts: int = 5
@@ -42,6 +44,8 @@ class Settings(BaseSettings):
                 problems.append("TERBAS_SECRET_KEY must be at least 32 chars")
             if self.sms_provider == "console":
                 problems.append("TERBAS_SMS_PROVIDER cannot be console in prod")
+            if self.payment_provider == "fake":
+                problems.append("TERBAS_PAYMENT_PROVIDER cannot be fake in prod")
             if self.database_url.startswith("sqlite"):
                 problems.append("use PostgreSQL in prod")
             if not self.cors_origins:
