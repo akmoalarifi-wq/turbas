@@ -10,9 +10,11 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import (
-    Area, Message, Order, Partner, Promotion, Redemption, Report, Reward, ServiceDef, User, WarrantyReview,
+    Area, CancelRequest, Message, Order, Partner, PointsEntry, Product, Promotion, Redemption, Report, Reward, ServiceDef,
+    User, WarrantyReview, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
+from ..services import apply_no_show_rule, loyalty_fund
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -59,7 +61,74 @@ def stats(db: Session = Depends(get_db)):
         "commission": round(float(db.scalar(select(func.coalesce(
             func.sum(paid.c.total * paid.c.commission_rate), 0)))), 2),
         "points_payouts": round(float(db.scalar(select(func.coalesce(func.sum(Redemption.platform_payout), 0)))), 2),
+        "loyalty_fund": loyalty_fund(db),
+        "cancel_requests_waiting": db.scalar(select(func.count()).select_from(CancelRequest).where(CancelRequest.status == "pending")),
     }
+
+
+@router.get("/cancel-requests")
+def cancel_requests(db: Session = Depends(get_db)):
+    out = []
+    for r in db.scalars(select(CancelRequest).order_by(CancelRequest.id.desc()).limit(200)):
+        o, pt = db.get(Order, r.order_id), db.get(Partner, r.partner_id)
+        out.append({"id": r.id, "order_id": r.order_id, "title": o.title, "order_status": o.status,
+                    "partner": f"{pt.legal_name} ({pt.code})", "reason": r.reason, "status": r.status,
+                    "at": r.created_at.isoformat()})
+    return out
+
+
+class DecisionIn(BaseModel):
+    approve: bool
+    note: str = Field(default="", max_length=300)
+
+
+@router.post("/cancel-requests/{req_id}")
+def decide_cancel(req_id: int, body: DecisionIn, db: Session = Depends(get_db)):
+    """Approve: the order is cancelled and counts against the workshop's commitment. Reject: the job goes on."""
+    r = db.get(CancelRequest, req_id)
+    if not r or r.status != "pending":
+        raise HTTPException(404, "ما فيه طلب ينتظر")
+    o = db.get(Order, r.order_id)
+    r.status, r.decision_note, r.decided_at = ("approved" if body.approve else "rejected"), body.note.strip(), utcnow()
+    if body.approve and o.status in ("pending_confirm", "confirmed", "in_progress"):
+        o.status, o.cancelled_by, o.cancel_reason = "cancelled", "partner", "ألغته الورشة بموافقة ترباس: " + r.reason[:150]
+        if o.product_id:
+            pr = db.get(Product, o.product_id)
+            if pr:
+                pr.stock += o.quantity
+        red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
+        if red:
+            db.add(PointsEntry(user_id=o.user_id, points=red.points, reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+        if o.payment_status == "paid":
+            o.payment_status = "refund_pending"
+    db.commit()
+    return {"ok": True}
+
+
+@router.get("/no-shows")
+def no_show_list(db: Session = Depends(get_db)):
+    out = []
+    for o in db.scalars(select(Order).where(Order.no_show.is_(True)).order_by(Order.id.desc()).limit(200)):
+        u, pt = db.get(User, o.user_id), db.get(Partner, o.partner_id)
+        out.append({"order_id": o.id, "title": o.title, "customer": f"{u.name or 'بدون اسم'} ({u.phone or 'محذوف'})",
+                    "partner": pt.code, "suspended_until": u.suspended_until and u.suspended_until.isoformat(),
+                    "user_id": u.id, "at": o.updated_at.isoformat()})
+    return out
+
+
+@router.post("/no-shows/{order_id}/undo")
+def undo_no_show(order_id: int, db: Session = Depends(get_db)):
+    """The customer showed it was a mistake: remove the no-show and lift the suspension if it no longer applies."""
+    o = db.get(Order, order_id)
+    if not o or not o.no_show:
+        raise HTTPException(404, "غير موجود")
+    o.no_show = False
+    db.flush()
+    u = db.get(User, o.user_id)
+    u.suspended_until = None
+    apply_no_show_rule(db, u)
+    db.commit()
+    return {"ok": True}
 
 
 @router.get("/partners")

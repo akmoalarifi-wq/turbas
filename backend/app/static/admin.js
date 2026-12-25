@@ -57,13 +57,41 @@ function form(fields, submitLabel, onSubmit) {
   return box;
 }
 const view = () => { const v = $("view"); v.replaceChildren(); return v; };
+const view_append = (n) => $("view").append(n);
 const num = (v) => (v === "" ? null : Number(v));
 
 const tabs = {
   async stats() {
     const s = await api("/admin/stats");
     view().append(table([s], [["customers", "عملاء"], ["partners", "شركاء"], ["orders", "طلبات"],
-      ["delivered_paid", "مكتملة ومدفوعة"], ["sales", "مبيعات"], ["commission", "عمولة"], ["points_payouts", "مدفوع عن النقاط"]]));
+      ["delivered_paid", "مكتملة ومدفوعة"], ["sales", "مبيعات"], ["commission", "عمولة"], ["points_payouts", "مدفوع عن النقاط"],
+      ["cancel_requests_waiting", "طلبات إلغاء تنتظر"]]));
+    const f = s.loyalty_fund;
+    view_append(el("h3", "صندوق نقاط الولاء (5% من الورش)"));
+    view_append(table([f], [["inflow", "دخل للصندوق"], ["payouts", "دُفع للورش عن النقاط"], ["balance", "الرصيد"]]));
+  },
+  async cancels() {
+    const rows = await api("/admin/cancel-requests");
+    view().append(el("p", "الورشة ما تقدر تلغي بعد ما تقبل. اضغط على الطلب عشان توافق أو ترفض. الموافقة تنزل التزام الورشة."));
+    view_append(table(rows, [["order_id", "الطلب"], ["title", "الخدمة"], ["partner", "الورشة"], ["reason", "السبب"],
+      [(r) => ({ pending: "ينتظر", approved: "موافق", rejected: "مرفوض" }[r.status]), "الحالة"]], async (r) => {
+      await openChat(r.order_id);
+      if (r.status !== "pending") return;
+      view_append(form([["note", "ملاحظة (اختياري)"]], "وافق على الإلغاء", async (d) => {
+        await api(`/admin/cancel-requests/${r.id}`, { body: { approve: true, note: d.note } }); tabs.cancels();
+      }));
+      view_append(form([["note", "سبب الرفض (اختياري)"]], "ارفض، يكمل الشغل", async (d) => {
+        await api(`/admin/cancel-requests/${r.id}`, { body: { approve: false, note: d.note } }); tabs.cancels();
+      }));
+    }));
+  },
+  async noshows() {
+    const rows = await api("/admin/no-shows");
+    view().append(el("p", "3 مرات عدم حضور خلال 90 يوم توقف العميل عن الطلب 14 يوم. اضغط على السطر لو تبي تشيل الاحتساب."));
+    view_append(table(rows, [["order_id", "الطلب"], ["title", "الخدمة"], ["customer", "العميل"], ["partner", "الورشة"],
+      [(r) => (r.suspended_until ? "موقوف لين " + r.suspended_until.slice(0, 10) : "—"), "الإيقاف"]], async (r) => {
+      if (confirm("تشيل عدم الحضور عن هالطلب؟")) { await api(`/admin/no-shows/${r.order_id}/undo`, { method: "POST" }); tabs.noshows(); }
+    }));
   },
   async orders() {
     const rows = await api("/orders");

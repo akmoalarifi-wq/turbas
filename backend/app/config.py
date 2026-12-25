@@ -39,7 +39,11 @@ class Settings(BaseSettings):
     commission_workshop: float = 0.15
     commission_shop: float = 0.10  # parts, tires, batteries, oils
     sar_per_point: int = 10
-    redemption_platform_share: float = 0.5  # platform pays workshop 50% of a redeemed service
+    redemption_platform_share: float = 0.5  # the loyalty fund pays the workshop 50% of a redeemed service's labor
+    loyalty_rate_workshop: float = 0.05  # extra share of workshop orders that goes into the shared loyalty fund
+    no_show_limit: int = 3  # no-shows within no_show_window_days suspend ordering
+    no_show_window_days: int = 90
+    no_show_suspend_days: int = 14
     # delivery fees carried over from the old site's zones; to confirm with the owner
     delivery_fee_to_workshop: float = 25
     delivery_fee_to_customer: float = 35

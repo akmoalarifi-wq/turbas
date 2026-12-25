@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .models import (
-    Area, Car, Offer, Order, Partner, PointsEntry, Review, Reward, VehicleBrand, VehicleModel, WarrantyReview, utcnow,
+    Area, Car, Offer, Order, Partner, PointsEntry, Review, Reward, User, VehicleBrand, VehicleModel, WarrantyReview, utcnow,
 )
 
 # ---------- tiers & points ----------
@@ -38,11 +38,31 @@ def points_balance(db: Session, user_id: int) -> int:
         PointsEntry.user_id == user_id)) or 0)
 
 
+def loyalty_for(kind: str) -> float:
+    return get_settings().loyalty_rate_workshop if kind == "workshop" else 0.0
+
+
+def point_value() -> float:
+    """What one point is backed by in the loyalty fund, at the highest tier bonus.
+    Every point comes from at least this much paid in, so payouts can't outgrow the fund."""
+    s = get_settings()
+    return s.sar_per_point * s.loyalty_rate_workshop / (1 + max(s.tier_silver_bonus, s.tier_platinum_bonus))
+
+
+def redemption_points(db: Session, reward: Reward, labor_price: float) -> int:
+    """Points needed to get this labor free: never less than the fund's half is worth."""
+    payout = labor_price * get_settings().redemption_platform_share
+    return max(reward.points_cost, math.ceil(payout / point_value() - 1e-9))
+
+
 def award_points_if_due(db: Session, order: Order) -> int:
-    """Points are earned only when the order is delivered AND paid, once."""
+    """Points are earned once, when a workshop order is delivered AND paid.
+    Only workshop orders pay into the loyalty fund, so only they earn points."""
     if order.points_awarded or order.status != "delivered" or order.payment_status != "paid":
         return 0
     order.points_awarded = True
+    if order.loyalty_rate <= 0:
+        return 0
     base = math.floor(order.total / get_settings().sar_per_point)
     if base <= 0:
         return 0
@@ -81,6 +101,11 @@ def partner_ratings(db: Session, partner_ids: list[int]) -> dict[int, dict]:
     for pid, n, honored in wrows:
         if n:
             out[pid]["warranty_honored_pct"] = round(100 * float(honored or 0) / n)
+    # cancelling after accepting or finishing late pulls the shown rating down
+    for pid, r in partner_reliability(db, partner_ids).items():
+        out[pid]["commitment_pct"] = r["commitment_pct"]
+        if out[pid]["app_rating"] is not None and r["commitment_pct"] is not None:
+            out[pid]["app_rating"] = round(out[pid]["app_rating"] * r["commitment_pct"] / 100, 2)
     return out
 
 
@@ -91,6 +116,7 @@ def public_partner(p: Partner, area_names: dict[int, str], ratings: dict) -> dic
         "code": p.code, "kind": p.kind, "area": area_names.get(p.area_id, ""),
         "google_rating": p.google_rating, "app_rating": r.get("app_rating"),
         "reviews": r.get("reviews", 0), "warranty_honored_pct": r.get("warranty_honored_pct"),
+        "commitment_pct": r.get("commitment_pct"),
     }
 
 
@@ -151,3 +177,46 @@ def best_offer_for_car(db: Session, partner_id: int, service_def_id: int, car) -
     scored = [(offer_fit(o, car.brand_id, car.model_id, g, car.cylinders, car.fuel), o) for o in rows]
     scored = [(sc, o) for sc, o in scored if sc is not None]
     return max(scored, key=lambda t: (t[0], -t[1].id))[1] if scored else None
+
+
+def loyalty_fund(db: Session) -> dict:
+    from .models import Redemption
+    paid = select(Order).where(Order.status == "delivered", Order.payment_status == "paid").subquery()
+    inflow = float(db.scalar(select(func.coalesce(func.sum(paid.c.total * paid.c.loyalty_rate), 0))) or 0)
+    payouts = float(db.scalar(select(func.coalesce(func.sum(Redemption.platform_payout), 0)).join(
+        Order, Order.id == Redemption.order_id).where(Order.status == "delivered")) or 0)
+    return {"inflow": round(inflow, 2), "payouts": round(payouts, 2), "balance": round(inflow - payouts, 2)}
+
+
+# ---------- reliability: cancellations after accepting, late jobs, no-shows ----------
+def partner_reliability(db: Session, partner_ids: list[int]) -> dict[int, dict]:
+    from .models import CancelRequest
+    out = {pid: {"done": 0, "late": 0, "cancelled_after_accept": 0} for pid in partner_ids}
+    if not partner_ids:
+        return out
+    for o in db.scalars(select(Order).where(Order.partner_id.in_(partner_ids), Order.status == "delivered")):
+        r = out[o.partner_id]
+        r["done"] += 1
+        if o.confirmed_at and o.delivered_at and o.duration_days and \
+                (o.delivered_at - o.confirmed_at) > timedelta(days=o.duration_days + 1):
+            r["late"] += 1
+    for pid, n in db.execute(select(CancelRequest.partner_id, func.count()).where(
+            CancelRequest.partner_id.in_(partner_ids), CancelRequest.status == "approved").group_by(CancelRequest.partner_id)):
+        out[pid]["cancelled_after_accept"] = n
+    for r in out.values():
+        total = r["done"] + r["cancelled_after_accept"]
+        r["commitment_pct"] = round(100 * (r["done"] - r["late"]) / total) if total else None
+    return out
+
+
+def no_shows(db: Session, user_id: int) -> int:
+    s = get_settings()
+    since = utcnow() - timedelta(days=s.no_show_window_days)
+    return int(db.scalar(select(func.count()).select_from(Order).where(
+        Order.user_id == user_id, Order.no_show.is_(True), Order.updated_at >= since)) or 0)
+
+
+def apply_no_show_rule(db: Session, user: User) -> None:
+    s = get_settings()
+    if no_shows(db, user.id) >= s.no_show_limit:
+        user.suspended_until = utcnow() + timedelta(days=s.no_show_suspend_days)

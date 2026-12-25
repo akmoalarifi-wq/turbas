@@ -12,7 +12,7 @@ from ..models import (
     AuthSession, Car, Order, PointsEntry, Reward, ServiceDef, User, VehicleGeneration, VehicleModel, utcnow,
 )
 from ..security import Principal, require_customer
-from ..services import annual_spend, car_summary, points_balance, tier_for
+from ..services import annual_spend, car_summary, no_shows, point_value, points_balance, tier_for
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -42,7 +42,9 @@ def _user(db: Session, p: Principal) -> User:
 def me(p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
     u = _user(db, p)
     spend = annual_spend(db, u.id)
+    suspended = u.suspended_until if u.suspended_until and u.suspended_until > utcnow() else None
     return {"id": u.id, "name": u.name, "phone": u.phone, "points": points_balance(db, u.id),
+            "suspended_until": suspended and suspended.isoformat(), "no_shows": no_shows(db, u.id),
             "annual_spend": spend, **tier_for(spend),
             "has_car": db.scalar(select(Car.id).where(Car.user_id == u.id)) is not None}
 
@@ -138,8 +140,11 @@ def my_rewards(car_id: int, p: Principal = Depends(require_customer), db: Sessio
         if s.id not in best or r.brand_id is not None:
             best[s.id] = (r, s)
     bal = points_balance(db, p.id)
+    # the real cost depends on the workshop's labor price: max(points_cost, ceil(labor * points_per_sar))
+    per_sar = get_settings().redemption_platform_share / point_value()
     return [{"reward_id": r.id, "service_def_id": s.id, "service_name": s.name, "points_cost": r.points_cost,
-             "affordable": bal >= r.points_cost} for r, s in best.values()]
+             "points_per_sar": round(per_sar, 4), "balance": bal, "affordable": bal >= r.points_cost}
+            for r, s in best.values()]
 
 
 @router.delete("")

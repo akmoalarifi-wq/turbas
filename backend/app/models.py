@@ -37,6 +37,7 @@ class User(Base):
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    suspended_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # repeated no-shows
 
     cars: Mapped[list["Car"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
@@ -214,6 +215,10 @@ class Order(Base):
     points_discount: Mapped[float] = mapped_column(Float, default=0)  # labor covered by points
     total: Mapped[float] = mapped_column(Float, default=0)  # what the customer pays
     commission_rate: Mapped[float] = mapped_column(Float, default=0)
+    loyalty_rate: Mapped[float] = mapped_column(Float, default=0)  # share paid into the shared loyalty fund
+    duration_days: Mapped[float] = mapped_column(Float, default=0)  # the workshop's stated time for the job
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    no_show: Mapped[bool] = mapped_column(Boolean, default=False)  # the workshop says the customer never came
     warranty_days: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(20), default="pending_confirm", index=True)
     payment_method: Mapped[str] = mapped_column(String(16), default="cash")
@@ -368,3 +373,16 @@ class SupportMessage(Base):
     from_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     body: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CancelRequest(Base):
+    """After accepting, a workshop can't cancel by itself: it asks, and the Terbas team decides."""
+    __tablename__ = "cancel_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    reason: Mapped[str] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # pending | approved | rejected
+    decision_note: Mapped[str] = mapped_column(String(300), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

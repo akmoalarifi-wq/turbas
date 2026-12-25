@@ -7,7 +7,7 @@ import { Button, Card, Chip, ErrorText, Input, Screen, T, Title } from "../../co
 const DELIVERY = [["pickup", "استلام من المحل", 0], ["to_workshop", "توصيل للورشة", 25], ["to_customer", "توصيل لموقعي", 35]] as const;
 const PAY = [["cash", "كاش", true], ["apple_pay", "Apple Pay", false], ["tamara", "تمارا", false], ["tabby", "تابي", false]] as const;
 
-type Reward = { reward_id: number; service_def_id: number; service_name: string; points_cost: number; affordable: boolean };
+type Reward = { reward_id: number; service_def_id: number; service_name: string; points_cost: number; points_per_sar: number; balance: number };
 
 export default function NewOrder() {
   const p = useLocalSearchParams<{ offer_id?: string; product_id?: string; title: string; price: string; diagnosis?: string;
@@ -99,14 +99,19 @@ export default function NewOrder() {
               value={note} onChangeText={setNote} maxLength={500} multiline />
           </>
         )}
-        {reward && (
+        {reward && (() => {
+          // free labor costs more points on a pricier job, so the shared fund can always pay its half
+          const cost = Math.max(reward.points_cost, Math.ceil(price * reward.points_per_sar - 1e-6));
+          const ok = reward.balance >= cost;
+          return (
           <Card>
             <T bold>استبدل نقاطك</T>
-            <T muted>أجرة اليد مجاناً مقابل {reward.points_cost} نقطة</T>
-            <Chip label={usePoints ? "مستخدم" : reward.affordable ? "استخدم النقاط" : "نقاطك ما تكفي"} on={usePoints}
-              onPress={() => reward.affordable && setUsePoints(!usePoints)} />
+            <T muted>أجرة اليد مجاناً مقابل {cost} نقطة · عندك {reward.balance}</T>
+            <Chip label={usePoints ? "مستخدم" : ok ? "استخدم النقاط" : "نقاطك ما تكفي"} on={usePoints}
+              onPress={() => ok && setUsePoints(!usePoints)} />
           </Card>
-        )}
+          );
+        })()}
         <T bold>طريقة الدفع</T>
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
           {PAY.map(([k, label, ready]) => <Chip key={k} label={ready ? label : `${label} (قريباً)`} on={pay === k} onPress={() => ready && setPay(k)} />)}

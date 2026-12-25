@@ -167,15 +167,16 @@ def stats(p: Principal = Depends(require_partner), db: Session = Depends(get_db)
     done = [o for o in orders if o.status == "delivered" and o.payment_status == "paid"]
     sales = sum(o.total for o in done)
     commission = sum(o.total * o.commission_rate for o in done)
+    loyalty = sum(o.total * o.loyalty_rate for o in done)
     payouts = sum(r.platform_payout for r in db.scalars(
         select(Redemption).join(Order, Order.id == Redemption.order_id).where(
             Order.partner_id == p.id, Order.status == "delivered")))
     count = lambda st: sum(1 for o in orders if o.status == st)  # noqa: E731
     return {"new": count("pending_confirm"), "confirmed": count("confirmed"), "in_progress": count("in_progress"),
             "delivered": count("delivered"), "cancelled": count("cancelled"),
-            "sales": round(sales, 2), "commission": round(commission, 2),
+            "sales": round(sales, 2), "commission": round(commission, 2), "loyalty": round(loyalty, 2),
             "points_payouts_from_terbas": round(payouts, 2),
-            "net": round(sales - commission + payouts, 2)}
+            "net": round(sales - commission - loyalty + payouts, 2)}
 
 
 @router.post("/products/{product_id}/image")

@@ -116,7 +116,11 @@ def test_redeem_points_and_refund_on_cancel(client):
     bal = client.get("/api/v1/me/points", headers=cust).json()["balance"]
     r = client.post("/api/v1/orders", headers=cust, json={"offer_id": offer["id"], "car_id": car, "use_points": True})
     assert r.status_code == 201 and r.json()["total"] == 0
-    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == bal - pads["points_cost"]
+    # cost follows the workshop's labor price so the loyalty fund always covers its half
+    import math
+    cost = max(pads["points_cost"], math.ceil(offer["price"] * pads["points_per_sar"] - 1e-6))
+    assert cost > pads["points_cost"]
+    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == bal - cost
     st = client.get("/api/v1/partner/stats", headers=part).json()
     assert client.post(f"/api/v1/orders/{r.json()['id']}/cancel", headers=cust, json={}).status_code == 200
     assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == bal

@@ -5,7 +5,7 @@ import { api, sar, STATUS } from "../../../lib/api";
 import { useAuth } from "../../../lib/auth";
 import { Button, Card, Chip, ErrorText, Loading, T, Title } from "../../../components/ui";
 
-type Stats = { new: number; confirmed: number; in_progress: number; delivered: number; sales: number;
+type Stats = { new: number; confirmed: number; in_progress: number; delivered: number; sales: number; loyalty: number;
   commission: number; points_payouts_from_terbas: number; net: number };
 type Row = { id: number; title: string; status: string; total: number; car: string; created_at: string; note?: string };
 
@@ -30,7 +30,8 @@ export default function PartnerHome() {
           <Title>{partner.name} · {partner.code}</Title>
           <Card>
             <T>طلبات جديدة {stats.new} · مؤكدة {stats.confirmed} · قيد التنفيذ {stats.in_progress}</T>
-            <T muted>المبيعات {sar(stats.sales)} · العمولة {sar(stats.commission)} · صافي لك {sar(stats.net)}</T>
+            <T muted>المبيعات {sar(stats.sales)} · عمولة ترباس {sar(stats.commission)} · نقاط الولاء {sar(stats.loyalty)}</T>
+            <T muted>ترباس دفع لك عن النقاط {sar(stats.points_payouts_from_terbas)} · صافي لك {sar(stats.net)}</T>
             <T muted>تقييمك بترباس {partner.app_rating ?? "—"} ({partner.reviews}) · قوقل {partner.google_rating ?? "—"}</T>
           </Card>
           <ErrorText msg={err} />

@@ -48,6 +48,12 @@ export default function HomeScreen() {
             <Text style={{ color: C.brand }}>{me?.points ?? 0} نقطة · {me?.tier_name}</Text>
           </Pressable>
         </View>
+        {!!me?.suspended_until && (
+          <Card>
+            <T bold>حسابك موقوف عن الطلبات لين {me.suspended_until.slice(0, 10)}</T>
+            <T muted>بسبب عدم الحضور لأكثر من موعد. لو فيه خطأ كلمنا من الدعم الفني.</T>
+          </Card>
+        )}
         <Pressable onPress={() => router.push("/cars")} style={{ flexDirection: "row-reverse", alignItems: "center", backgroundColor: "#fff",
           borderRadius: 12, borderWidth: 1, borderColor: C.border, padding: 12, marginBottom: 8 }}>
           <Text style={{ fontSize: 20, marginLeft: 8 }}>🚗</Text>

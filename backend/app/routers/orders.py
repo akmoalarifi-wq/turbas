@@ -12,12 +12,14 @@ from .. import push
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
-    Car, Message, Offer, Order, OrderAddon, Partner, PointsEntry, Product, Redemption, Report, Review, ServiceDef, User,
+    CancelRequest, Car, Message, Offer, Order, OrderAddon, Partner, PointsEntry, Product, Redemption, Report, Review,
+    ServiceDef, User,
     WarrantyReview, utcnow,
 )
 from ..security import Principal, current_principal, require_customer, require_partner
 from ..services import (
-    award_points_if_due, best_offer_for_car, car_summary, commission_for, mask_contacts, points_balance, reward_for,
+    apply_no_show_rule, award_points_if_due, best_offer_for_car, car_summary, commission_for, loyalty_for, mask_contacts,
+    points_balance, redemption_points, reward_for,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -65,7 +67,7 @@ def _view(db: Session, o: Order, role: str) -> dict:
         "points_discount": o.points_discount, "total": o.total, "warranty_days": o.warranty_days,
         "car": o.car_summary, "appointment_at": o.appointment_at and o.appointment_at.isoformat(),
         "delivered_at": o.delivered_at and o.delivered_at.isoformat(), "created_at": o.created_at.isoformat(),
-        "cancel_reason": o.cancel_reason, "note": o.customer_note,
+        "cancel_reason": o.cancel_reason, "note": o.customer_note, "no_show": o.no_show,
     }
     d["addons"] = [{"id": a.id, "kind": a.kind, "title": a.title, "price": a.price, "reason": a.reason,
                     "status": a.status} for a in db.scalars(select(OrderAddon).where(OrderAddon.order_id == o.id)
@@ -85,6 +87,10 @@ def _view(db: Session, o: Order, role: str) -> dict:
         d["customer_name"] = (u.name.split()[0] if u and u.name else "عميل")
         d["commission_rate"] = o.commission_rate
         d["commission"] = round(o.total * o.commission_rate, 2)
+        d["loyalty_rate"] = o.loyalty_rate
+        d["loyalty"] = round(o.total * o.loyalty_rate, 2)
+        cr = db.scalar(select(CancelRequest).where(CancelRequest.order_id == o.id).order_by(CancelRequest.id.desc()).limit(1))
+        d["cancel_request"] = {"status": cr.status, "reason": cr.reason, "note": cr.decision_note} if cr else None
         if o.delivery_address and o.status in ("confirmed", "in_progress", "delivered"):
             d["delivery_address"] = o.delivery_address
         red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
@@ -117,6 +123,10 @@ def _warranty_review_open(db: Session, o: Order) -> bool:
 def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(require_customer),
                  db: Session = Depends(get_db)):
     s = get_settings()
+    user = db.get(User, p.id)
+    if user.suspended_until and user.suspended_until > utcnow():
+        raise HTTPException(403, f"حسابك موقوف عن الطلبات لين {user.suspended_until:%Y-%m-%d} بسبب عدم الحضور أكثر من مرة. "
+                                 "لو فيه خطأ كلم الدعم الفني من حسابك.")
     car = db.get(Car, body.car_id)
     if not car or car.user_id != p.id:
         raise HTTPException(422, "سجّل سيارتك أول")
@@ -143,14 +153,16 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         sd = db.get(ServiceDef, off.service_def_id)
         o.partner_id, o.offer_id, o.title = partner.id, off.id, sd.name
         o.labor_price, o.warranty_days, o.quantity = off.price, off.warranty_days, 1
+        o.duration_days = off.duration_days
         if body.use_points:
             reward = reward_for(db, sd.id, car.brand_id)
             if not reward:
                 raise HTTPException(422, "هذي الخدمة ما تُستبدل بالنقاط")
-            if points_balance(db, p.id) < reward.points_cost:
-                raise HTTPException(422, "نقاطك ما تكفي")
+            cost = redemption_points(db, reward, off.price)
+            if points_balance(db, p.id) < cost:
+                raise HTTPException(422, f"تحتاج {cost} نقطة لهالخدمة")
             o.points_discount = off.price
-            redemption = (reward, off.price * s.redemption_platform_share)
+            redemption = (reward, off.price * s.redemption_platform_share, cost)
     else:
         pr = db.get(Product, body.product_id)
         partner = pr and db.get(Partner, pr.partner_id)
@@ -165,13 +177,14 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         o.delivery_fee = {"pickup": 0, "to_workshop": s.delivery_fee_to_workshop,
                           "to_customer": s.delivery_fee_to_customer}[body.delivery_option]
     o.commission_rate = commission_for(partner.kind)
+    o.loyalty_rate = loyalty_for(partner.kind)
     o.total = round(o.labor_price + o.parts_price + o.delivery_fee - o.points_discount, 2)
     db.add(o)
     db.flush()
     if redemption:
-        reward, payout = redemption
-        db.add(PointsEntry(user_id=p.id, points=-reward.points_cost, reason="استبدال نقاط", order_id=o.id))
-        db.add(Redemption(user_id=p.id, reward_id=reward.id, order_id=o.id, points=reward.points_cost,
+        reward, payout, cost = redemption
+        db.add(PointsEntry(user_id=p.id, points=-cost, reason="استبدال نقاط", order_id=o.id))
+        db.add(Redemption(user_id=p.id, reward_id=reward.id, order_id=o.id, points=cost,
                           platform_payout=round(payout, 2)))
     db.commit()
     _notify(bg, db, "partner", o.partner_id, "طلب جديد", f"#{o.id} · {o.title}", o.id)
@@ -232,8 +245,10 @@ def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "
     if o.status not in allowed_from:
         raise HTTPException(409, "ما يمديك تسوي هالخطوة الحين")
     o.status = to
-    if action == "confirm" and body and body.appointment_at:
-        o.appointment_at = body.appointment_at
+    if action == "confirm":
+        o.confirmed_at = utcnow()
+        if body and body.appointment_at:
+            o.appointment_at = body.appointment_at
     if to == "delivered":
         o.delivered_at = utcnow()
         award_points_if_due(db, o)
@@ -283,6 +298,8 @@ class CancelIn(BaseModel):
 def cancel(order_id: int, body: CancelIn, p: Principal = Depends(current_principal),
            db: Session = Depends(get_db)):
     o = _load(db, order_id, p)
+    if p.role == "partner" and o.status != "pending_confirm":
+        raise HTTPException(409, "بعد ما قبلت الطلب ما تقدر تلغيه بنفسك. ارفع طلب إلغاء وفريق ترباس يراجعه")
     if o.status not in ("pending_confirm", "confirmed"):
         raise HTTPException(409, "ما يمديك تلغي بعد ما بدأ الشغل، كلم الورشة بالمحادثة")
     o.status, o.cancelled_by, o.cancel_reason = "cancelled", p.role, body.reason.strip()
@@ -297,6 +314,45 @@ def cancel(order_id: int, body: CancelIn, p: Principal = Depends(current_princip
         o.payment_status = "refund_pending"
     db.commit()
     return _view(db, o, p.role)
+
+
+# ---------- after accepting: cancel requests and no-shows ----------
+class CancelRequestIn(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+@router.post("/{order_id}/cancel-request", status_code=201)
+def cancel_request(order_id: int, body: CancelRequestIn, p: Principal = Depends(require_partner),
+                   db: Session = Depends(get_db)):
+    """The workshop asks Terbas to cancel an accepted order. The customer isn't dropped without a review."""
+    o = _load(db, order_id, p)
+    if o.status not in ("confirmed", "in_progress"):
+        raise HTTPException(409, "الطلب مو بحالة تحتاج طلب إلغاء")
+    if db.scalar(select(CancelRequest.id).where(CancelRequest.order_id == o.id, CancelRequest.status == "pending")):
+        raise HTTPException(409, "فيه طلب إلغاء ينتظر المراجعة")
+    db.add(CancelRequest(order_id=o.id, partner_id=p.id, reason=mask_contacts(body.reason.strip())))
+    db.commit()
+    return _view(db, o, "partner")
+
+
+@router.post("/{order_id}/no-show")
+def mark_no_show(order_id: int, bg: BackgroundTasks, p: Principal = Depends(require_partner),
+                 db: Session = Depends(get_db)):
+    """The customer never came. Counts on the customer; repeated no-shows pause their ordering."""
+    o = _load(db, order_id, p)
+    if o.status != "confirmed":
+        raise HTTPException(409, "عدم الحضور يكون لطلب مقبول وما بدأ شغله")
+    if o.appointment_at and utcnow() < o.appointment_at:
+        raise HTTPException(409, "ما جا موعده للحين")
+    o.status, o.cancelled_by, o.no_show, o.cancel_reason = "cancelled", "partner", True, "العميل ما حضر"
+    red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
+    if red:
+        db.add(PointsEntry(user_id=o.user_id, points=red.points, reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+    db.flush()
+    apply_no_show_rule(db, db.get(User, o.user_id))
+    db.commit()
+    _notify(bg, db, "customer", o.user_id, "سجلت الورشة إنك ما حضرت", f"{o.title}. لو فيه خطأ كلم الدعم الفني.", o.id)
+    return _view(db, o, "partner")
 
 
 # ---------- chat ----------
