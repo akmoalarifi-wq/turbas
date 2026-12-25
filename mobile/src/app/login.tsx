@@ -1,6 +1,6 @@
 import { router } from "expo-router";
 import { useState } from "react";
-import { api } from "../lib/api";
+import { api, DEMO } from "../lib/api";
 import { IS_PARTNER_APP, VARIANT } from "../lib/variant";
 import { useAuth } from "../lib/auth";
 import { Button, ErrorText, Input, Screen, T, Title } from "../components/ui";
@@ -35,6 +35,9 @@ export default function Login() {
     <Screen>
       <Title>{IS_PARTNER_APP ? "ترباس للأعمال" : "أهلاً بك في ترباس"}</Title>
       {IS_PARTNER_APP && step === "phone" && <T muted>للورش والمحلات المسجلة. لو محلك مو مسجل، تواصل مع ترباس.</T>}
+      {DEMO && <T muted>{IS_PARTNER_APP
+        ? "نسخة تجربة: اكتب أي رقم ينتهي بـ 1 للورشة، أو 6 لمحل القطع، أو 10 لمحل الكفرات. والرمز أي 6 أرقام."
+        : "نسخة تجربة: اكتب أي رقم جوال، والرمز أي 6 أرقام. البيانات تجريبية وتنمسح لما تقفل الصفحة."}</T>}
       {step === "phone" ? (
         <>
           <T muted>نرسل لك رمز تحقق على جوالك</T>

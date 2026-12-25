@@ -1,0 +1,568 @@
+/**
+ * Demo mode: a small in-memory copy of the Terbas server so the app can be tried in a browser
+ * with no server. Only used when EXPO_PUBLIC_DEMO=1. Mirrors backend/app/routers (same shapes).
+ * Nothing leaves the page; data resets on reload.
+ */
+import seed from "./demo-data.json";
+
+type Any = Record<string, any>;
+export class DemoError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+const fail = (status: number, msg: string): never => { throw new DemoError(status, msg); };
+
+const S = {
+  commission_workshop: 0.15, commission_shop: 0.1, sar_per_point: 10, redemption_share: 0.5,
+  fee_to_workshop: 25, fee_to_customer: 35, silver: 3000, platinum: 10000, silver_bonus: 0.1, platinum_bonus: 0.2,
+};
+
+// ---------- data ----------
+const db: Any = JSON.parse(JSON.stringify(seed));
+const nextId: Record<string, number> = {};
+const newId = (t: string) => {
+  if (!nextId[t]) nextId[t] = (db[t] ?? []).reduce((m: number, r: Any) => Math.max(m, r.id), 0);
+  return ++nextId[t];
+};
+for (const t of ["users", "cars", "orders", "messages", "points", "redemptions", "reviews", "warranty", "reports", "addons"]) db[t] = [];
+const now = () => new Date().toISOString();
+const byId = (t: string, id: number) => db[t].find((r: Any) => r.id === Number(id));
+
+// fuller sample: more workshops and shops, prices for every service
+(function enrich() {
+  const extra = [
+    ["workshop", "WR-1003", 2, 4.3], ["workshop", "WR-1004", 3, 4.7],
+    ["batteries", "BT-1001", 1, 4.4], ["oils", "OL-1001", 1, 4.6],
+  ] as const;
+  for (const [kind, code, area_id, google_rating] of extra)
+    db.partners.push({ id: newId("partners"), kind, code, legal_name: `محل تجريبي ${code}`, phone: "", area_id, map_url: "", google_rating, active: true });
+  const base: Record<string, number> = { mechanics: 180, transmission: 300, oil_service: 40, electrical: 120, cooling: 150,
+    ac: 160, brakes: 110, suspension: 150, tires_svc: 30, body: 350, diagnostics: 100, programming: 250 };
+  const rootOf = (catId: number): string => {
+    const c = byId("categories", catId);
+    return c.parent_id ? byId("categories", c.parent_id).slug : c.slug;
+  };
+  const shops = db.partners.filter((p: Any) => p.kind === "workshop");
+  db.services.forEach((s: Any, i: number) => {
+    const b = base[rootOf(s.category_id)] ?? 150;
+    shops.forEach((p: Any, j: number) => {
+      if ((i + j) % 4 === 3) return; // not every workshop does every job
+      if (db.offers.some((o: Any) => o.partner_id === p.id && o.service_def_id === s.id)) return;
+      db.offers.push({ id: newId("offers"), partner_id: p.id, service_def_id: s.id, price: Math.round(b * (0.8 + ((i * 7 + j * 13) % 9) / 10) / 5) * 5,
+        duration_days: 1, warranty_days: [30, 60, 90, 180][(i + j) % 4], includes: "", excludes: "", fits_brand_id: null,
+        fits_cylinders: null, fits_fuel: null, active: true });
+    });
+  });
+  const pid = (code: string) => db.partners.find((p: Any) => p.code === code).id;
+  const P = (partner: string, x: Any) => db.products.push({ id: newId("products"), partner_id: pid(partner), grade: "", part_number: "",
+    warranty_days: 0, tire_width: null, tire_aspect: null, tire_rim: null, battery_ah: null, viscosity: null, volume_l: null,
+    fits_brand_id: null, fits_model_id: null, fits_generation_id: null, stock: 10, active: true, ...x });
+  P("TY-1001", { kind: "tires", name: "كفر ميشلان Primacy 215/55R17", brand: "ميشلان", price: 520, warranty_days: 365, tire_width: 215, tire_aspect: 55, tire_rim: 17 });
+  P("TY-1001", { kind: "tires", name: "كفر بريجستون Dueler 265/65R17", brand: "بريجستون", price: 610, warranty_days: 365, tire_width: 265, tire_aspect: 65, tire_rim: 17 });
+  P("TY-1001", { kind: "tires", name: "كفر يوكوهاما 205/65R15", brand: "يوكوهاما", price: 330, warranty_days: 365, tire_width: 205, tire_aspect: 65, tire_rim: 15 });
+  P("BT-1001", { kind: "batteries", name: "بطارية فارتا 70 أمبير", brand: "فارتا", price: 420, warranty_days: 365, battery_ah: 70 });
+  P("BT-1001", { kind: "batteries", name: "بطارية أمرون 100 أمبير", brand: "أمرون", price: 560, warranty_days: 540, battery_ah: 100 });
+  P("OL-1001", { kind: "oils", name: "زيت موبيل 1 5W-30", brand: "موبيل", price: 185, viscosity: "5W-30", volume_l: 4 });
+  P("OL-1001", { kind: "oils", name: "زيت شل هيلكس 10W-40", brand: "شل", price: 120, viscosity: "10W-40", volume_l: 4 });
+  P("PR-1001", { kind: "parts", name: "فحمات أمامية كامري 2018-2024", brand: "تويوتا", grade: "أصلي", part_number: "04465-06180", price: 280, warranty_days: 90 });
+  P("PR-1001", { kind: "parts", name: "فلتر زيت تويوتا", brand: "تويوتا", grade: "أصلي", part_number: "04152-YZZA6", price: 35 });
+  for (const p of db.products) p.image_url = null;
+
+  // a sample customer with history so the workshop app has orders to show
+  const u = { id: newId("users"), name: "سعد", phone: "+966500000099" };
+  db.users.push(u);
+  const camry = db.models.find((m: Any) => m.name_en === "Camry");
+  const car = { id: newId("cars"), user_id: u.id, brand_id: camry.brand_id, model_id: camry.id, generation_id: null, year: 2020,
+    cylinders: 4, fuel: "petrol", color: "أبيض", is_default: true };
+  db.cars.push(car);
+  const wr = pid("WR-1001");
+  const offer = (name: string) => db.offers.find((o: Any) => o.partner_id === wr && byId("services", o.service_def_id).name === name)
+    ?? db.offers.find((o: Any) => o.partner_id === wr);
+  const mk = (name: string, status: string, msgs: string[]) => {
+    const off = offer(name);
+    const o = { id: newId("orders"), user_id: u.id, car_id: car.id, car_summary: carSummary(car), partner_id: wr, offer_id: off.id,
+      product_id: null, title: byId("services", off.service_def_id).name, quantity: 1, delivery_option: "pickup", delivery_address: "",
+      payment_method: "cash", payment_status: "unpaid", status, labor_price: off.price, parts_price: 0, delivery_fee: 0,
+      points_discount: 0, total: off.price, commission_rate: S.commission_workshop, warranty_days: off.warranty_days,
+      appointment_at: null, delivered_at: null, created_at: now(), cancel_reason: "", points_awarded: false };
+    db.orders.push(o);
+    msgs.forEach((body, i) => db.messages.push({ id: newId("messages"), order_id: o.id, sender_role: i % 2 ? "partner" : "customer", body, created_at: now() }));
+  };
+  mk("تغيير فحمات أمامية", "pending_confirm", ["السلام عليكم، أقدر أجي بكرة العصر؟"]);
+  mk("فحص مكيف", "confirmed", ["المكيف يطلع هوا حار", "حياك بكرة الساعة 5، نفحصه ونعلمك"]);
+})();
+
+function carSummary(car: Any) {
+  const b = byId("brands", car.brand_id), m = byId("models", car.model_id);
+  return `${b?.name_ar ?? ""} ${m?.name_ar ?? ""} ${car.year} · ${car.cylinders} سلندر`;
+}
+
+// ---------- helpers mirrored from services.py ----------
+const pointsBalance = (uid: number) => db.points.filter((e: Any) => e.user_id === uid).reduce((s: number, e: Any) => s + e.points, 0);
+const annualSpend = (uid: number) => {
+  const since = Date.now() - 365 * 864e5;
+  return db.orders.filter((o: Any) => o.user_id === uid && o.status === "delivered" && o.payment_status === "paid"
+    && Date.parse(o.delivered_at) >= since).reduce((s: number, o: Any) => s + o.total, 0);
+};
+const tierFor = (spend: number) => spend >= S.platinum ? { tier: "platinum", tier_name: "بلاتيني", bonus: S.platinum_bonus, next_at: null }
+  : spend >= S.silver ? { tier: "silver", tier_name: "فضي", bonus: S.silver_bonus, next_at: S.platinum }
+  : { tier: "normal", tier_name: "عادي", bonus: 0, next_at: S.silver };
+function awardPoints(o: Any) {
+  if (o.points_awarded || o.status !== "delivered" || o.payment_status !== "paid") return;
+  const pts = Math.floor((o.total * (1 + tierFor(annualSpend(o.user_id)).bonus)) / S.sar_per_point);
+  if (pts > 0) db.points.push({ id: newId("points"), user_id: o.user_id, points: pts, reason: `طلب #${o.id}`, order_id: o.id, created_at: now() });
+  o.points_awarded = true;
+}
+function ratings(pid: number) {
+  const rs = db.reviews.filter((r: Any) => r.partner_id === pid);
+  const ws = db.warranty.filter((w: Any) => w.partner_id === pid && w.needed_warranty);
+  return {
+    app_rating: rs.length ? Math.round((rs.reduce((s: number, r: Any) => s + (r.dealing + r.quality + r.timeliness) / 3, 0) / rs.length) * 100) / 100 : null,
+    reviews: rs.length,
+    warranty_honored_pct: ws.length ? Math.round((ws.filter((w: Any) => w.honored).length / ws.length) * 100) : null,
+  };
+}
+const publicPartner = (p: Any) => ({ code: p.code, kind: p.kind, area: byId("areas", p.area_id)?.name ?? "", google_rating: p.google_rating, ...ratings(p.id) });
+export function maskContacts(text: string) {
+  const t = text.replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+  return t.replace(/(?:\+|00)?\s*(?:966|0)?\s*5(?:[\s-]?\d){8}/g, "[رقم محجوب]").replace(/(?:https?:\/\/|wa\.me\/|www\.)\S+/gi, "[رابط محجوب]");
+}
+function sortRows(rows: Any[], sort?: string) {
+  const r = (x: Any) => x.provider.app_rating ?? x.provider.google_rating ?? 0;
+  if (sort === "price_asc") rows.sort((a, b) => a.price - b.price);
+  if (sort === "price_desc") rows.sort((a, b) => b.price - a.price);
+  if (sort === "rating_desc") rows.sort((a, b) => r(b) - r(a));
+  if (sort === "rating_asc") rows.sort((a, b) => r(a) - r(b));
+  return rows;
+}
+const catAndKids = (id: number) => db.categories.filter((c: Any) => c.id === id || c.parent_id === id).map((c: Any) => c.id);
+
+// ---------- session ----------
+type Who = { role: "customer" | "partner"; id: number } | null;
+let who: Who = null;
+const tokens: Record<string, Who> = {};
+const needCustomer = () => (who?.role === "customer" ? who.id : fail(401, "سجّل دخولك"));
+const needPartner = () => (who?.role === "partner" ? who.id : fail(401, "سجّل دخولك"));
+
+function orderView(o: Any, role: string) {
+  const d: Any = {
+    id: o.id, title: o.title, status: o.status, payment_status: o.payment_status, payment_method: o.payment_method,
+    labor_price: o.labor_price, parts_price: o.parts_price, quantity: o.quantity, delivery_option: o.delivery_option,
+    delivery_fee: o.delivery_fee, points_discount: o.points_discount, total: o.total, warranty_days: o.warranty_days,
+    car: o.car_summary, appointment_at: o.appointment_at, delivered_at: o.delivered_at, created_at: o.created_at,
+    cancel_reason: o.cancel_reason,
+    addons: db.addons.filter((a: Any) => a.order_id === o.id).map(({ id, kind, title, price, reason, status }: Any) => ({ id, kind, title, price, reason, status })),
+  };
+  const p = byId("partners", o.partner_id);
+  const confirmed = ["confirmed", "in_progress", "delivered"].includes(o.status);
+  if (role === "customer") {
+    d.provider_code = p.code;
+    d.delivery_address = o.delivery_address;
+    if (confirmed) d.provider_map_url = p.map_url;
+    d.can_review = o.status === "delivered" && o.payment_status === "paid" && !db.reviews.some((r: Any) => r.order_id === o.id);
+    d.can_review_warranty = false;
+  } else {
+    const u = byId("users", o.user_id);
+    d.customer_name = u?.name ? u.name.split(" ")[0] : "عميل";
+    d.commission_rate = o.commission_rate;
+    d.commission = Math.round(o.total * o.commission_rate * 100) / 100;
+    if (o.delivery_address && confirmed) d.delivery_address = o.delivery_address;
+    d.points_payout_from_terbas = db.redemptions.find((r: Any) => r.order_id === o.id)?.platform_payout ?? 0;
+  }
+  return d;
+}
+function loadOrder(id: number) {
+  const o = byId("orders", id);
+  const ok = o && ((who?.role === "customer" && o.user_id === who.id) || (who?.role === "partner" && o.partner_id === who.id));
+  return ok ? o : fail(404, "الطلب غير موجود");
+}
+const recompute = (o: Any) => { o.total = Math.round((o.labor_price + o.parts_price + o.delivery_fee - o.points_discount) * 100) / 100; };
+
+// ---------- routes ----------
+type Ctx = { m: string; q: Any; b: Any; p: string[] };
+type Handler = (c: Ctx) => any;
+const routes: [string, string, Handler][] = [];
+const on = (m: string, path: string, h: Handler) => routes.push([m, path, h]);
+
+on("POST", "/auth/otp/request", () => ({ sent: true, expires_in: 300 }));
+on("POST", "/auth/otp/verify", ({ b }) => {
+  if (!/^\d{6}$/.test(b.code ?? "")) fail(400, "الرمز غلط");
+  const digits = String(b.phone ?? "").replace(/\D/g, "").slice(-9);
+  let w: Who;
+  if (b.role === "partner") {
+    const code = digits.endsWith("6") ? "PR-1001" : digits.endsWith("10") ? "TY-1001" : "WR-1001";
+    w = { role: "partner", id: db.partners.find((p: Any) => p.code === code).id };
+  } else {
+    let u = db.users.find((x: Any) => x.phone === "+966" + digits);
+    if (!u) { u = { id: newId("users"), name: (b.name ?? "").trim(), phone: "+966" + digits }; db.users.push(u); }
+    w = { role: "customer", id: u.id };
+  }
+  const token = "demo-" + Math.random().toString(36).slice(2);
+  tokens[token] = w;
+  return { token, role: w!.role, profile: {} };
+});
+on("POST", "/auth/logout", () => ({ ok: true }));
+
+on("GET", "/areas", () => db.areas.filter((a: Any) => a.active).map(({ id, name }: Any) => ({ id, name })));
+on("GET", "/home", () => ({ sections: db.sections, promotions: [] }));
+on("GET", "/categories", ({ q }) => db.categories.filter((c: Any) => (q.parent_id ? c.parent_id === Number(q.parent_id) : c.parent_id === null))
+  .sort((a: Any, b: Any) => a.sort - b.sort).map(({ id, slug, name, icon }: Any) => ({ id, slug, name, icon })));
+on("GET", "/services", ({ q }) => db.services.filter((s: Any) => (!q.category_id || s.category_id === Number(q.category_id)) && (!q.q || s.name.includes(q.q))));
+function offers(q: Any) {
+  const cats = q.category_id ? catAndKids(Number(q.category_id)) : null;
+  const rows = db.offers.filter((o: Any) => {
+    const p = byId("partners", o.partner_id), s = byId("services", o.service_def_id);
+    return o.active && p.active && p.kind === "workshop" && (!q.area_id || p.area_id === Number(q.area_id))
+      && (!q.service_def_id || o.service_def_id === Number(q.service_def_id)) && (!cats || cats.includes(s.category_id))
+      && (!q.brand_id || o.fits_brand_id === null || o.fits_brand_id === Number(q.brand_id))
+      && (!q.cylinders || o.fits_cylinders === null || o.fits_cylinders === Number(q.cylinders))
+      && (!q.fuel || o.fits_fuel === null || o.fits_fuel === q.fuel);
+  }).map((o: Any) => {
+    const s = byId("services", o.service_def_id);
+    return { id: o.id, service_def_id: s.id, service_name: s.name, price: o.price, duration_days: o.duration_days, warranty_days: o.warranty_days,
+      includes: o.includes || s.includes, excludes: o.excludes || s.excludes, provider: publicPartner(byId("partners", o.partner_id)) };
+  });
+  return sortRows(rows, q.sort).slice(0, Number(q.limit ?? 50));
+}
+on("GET", "/offers", ({ q }) => offers(q));
+on("GET", "/offers/for-my-car", ({ q }) => {
+  const uid = needCustomer();
+  const car = byId("cars", q.car_id);
+  if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
+  return offers({ ...q, brand_id: car.brand_id, cylinders: car.cylinders, fuel: car.fuel });
+});
+on("GET", "/products", ({ q }) => {
+  const rows = db.products.filter((x: Any) => {
+    const p = byId("partners", x.partner_id);
+    const eq = (k: string) => q[k] === undefined || x[k] === (typeof x[k] === "number" ? Number(q[k]) : q[k]);
+    return x.active && p.active && x.kind === q.kind && x.stock > 0 && (!q.area_id || p.area_id === Number(q.area_id))
+      && (!q.brand || x.brand === q.brand) && (!q.q || x.name.includes(q.q) || x.part_number.includes(q.q))
+      && ["tire_width", "tire_aspect", "tire_rim", "battery_ah", "viscosity"].every(eq);
+  }).map((x: Any) => ({
+    id: x.id, kind: x.kind, name: x.name, brand: x.brand, grade: x.grade, part_number: x.part_number, price: x.price,
+    warranty_days: x.warranty_days, tire_size: x.tire_width ? `${x.tire_width}/${x.tire_aspect}R${x.tire_rim}` : null,
+    battery_ah: x.battery_ah, viscosity: x.viscosity, volume_l: x.volume_l, in_stock: x.stock > 0,
+    provider: publicPartner(byId("partners", x.partner_id)), image_url: x.image_url,
+  }));
+  return sortRows(rows, q.sort).slice(0, 50);
+});
+on("GET", "/reference", () => db.reference);
+on("GET", "/vehicles/brands", () => [...db.brands].sort((a: Any, b: Any) => a.sort - b.sort).map(({ id, name_ar, name_en }: Any) => ({ id, name_ar, name_en })));
+on("GET", "/vehicles/models", ({ q }) => db.models.filter((m: Any) => m.brand_id === Number(q.brand_id))
+  .sort((a: Any, b: Any) => a.name_en.localeCompare(b.name_en)).map(({ id, name_ar, name_en }: Any) => ({ id, name_ar, name_en })));
+on("GET", "/vehicles/generations", ({ q }) => db.generations.filter((g: Any) => g.model_id === Number(q.model_id))
+  .sort((a: Any, b: Any) => a.year_from - b.year_from).map((g: Any) => ({ id: g.id, year_from: g.year_from, year_to: g.year_to, label: `${g.year_from}-${g.year_to}` })));
+
+// me
+const carOut = ({ id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default }: Any) =>
+  ({ id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default });
+on("GET", "/me", () => {
+  const uid = needCustomer(), u = byId("users", uid), spend = annualSpend(uid);
+  return { id: u.id, name: u.name, phone: u.phone, points: pointsBalance(uid), annual_spend: spend, ...tierFor(spend),
+    has_car: db.cars.some((c: Any) => c.user_id === uid) };
+});
+on("PATCH", "/me", ({ b }) => { byId("users", needCustomer()).name = String(b.name ?? "").trim(); return { ok: true }; });
+on("DELETE", "/me", () => {
+  const uid = needCustomer();
+  if (db.orders.some((o: Any) => o.user_id === uid && ["pending_confirm", "confirmed", "in_progress"].includes(o.status)))
+    fail(409, "عندك طلب مفتوح، أنهه أو ألغه قبل حذف الحساب");
+  db.cars = db.cars.filter((c: Any) => c.user_id !== uid);
+  Object.assign(byId("users", uid), { phone: null, name: "" });
+  return { ok: true };
+});
+on("GET", "/me/cars", () => {
+  const uid = needCustomer();
+  return db.cars.filter((c: Any) => c.user_id === uid).sort((a: Any, b: Any) => Number(b.is_default) - Number(a.is_default) || a.id - b.id).map(carOut);
+});
+on("POST", "/me/cars", ({ b }) => {
+  const uid = needCustomer();
+  const m = byId("models", b.model_id);
+  if (!m || m.brand_id !== Number(b.brand_id)) fail(422, "الموديل لا يتبع الماركة");
+  if (b.generation_id) {
+    const g = byId("generations", b.generation_id);
+    if (!g || g.model_id !== m.id || b.year < g.year_from || b.year > g.year_to) fail(422, "الجيل لا يطابق الموديل أو السنة");
+  }
+  const mine = db.cars.filter((c: Any) => c.user_id === uid);
+  const def = !!b.is_default || mine.length === 0;
+  if (def) mine.forEach((c: Any) => (c.is_default = false));
+  const car = { id: newId("cars"), user_id: uid, brand_id: Number(b.brand_id), model_id: Number(b.model_id), generation_id: b.generation_id ?? null,
+    year: Number(b.year), cylinders: Number(b.cylinders), fuel: b.fuel, color: b.color ?? "", is_default: def };
+  db.cars.push(car);
+  return carOut(car);
+});
+on("DELETE", "/me/cars/:id", ({ p }) => {
+  const uid = needCustomer(), car = byId("cars", Number(p[0]));
+  if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
+  db.cars = db.cars.filter((c: Any) => c !== car);
+  return { ok: true };
+});
+on("GET", "/me/points", () => {
+  const uid = needCustomer(), spend = annualSpend(uid);
+  return { balance: pointsBalance(uid), sar_per_point: S.sar_per_point, ...tierFor(spend), annual_spend: spend,
+    log: db.points.filter((e: Any) => e.user_id === uid).reverse().map((e: Any) => ({ points: e.points, reason: e.reason, order_id: e.order_id, at: e.created_at })) };
+});
+function rewardFor(sdId: number, brandId: number) {
+  const rs = db.rewards.filter((r: Any) => r.active && r.service_def_id === sdId && (r.brand_id === null || r.brand_id === brandId));
+  return rs.find((r: Any) => r.brand_id !== null) ?? rs[0];
+}
+on("GET", "/me/rewards", ({ q }) => {
+  const uid = needCustomer(), car = byId("cars", q.car_id);
+  if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
+  const bal = pointsBalance(uid);
+  const ids = [...new Set(db.rewards.map((r: Any) => r.service_def_id))] as number[];
+  return ids.map((sid) => rewardFor(sid, car.brand_id)).filter(Boolean).map((r: Any) => ({
+    reward_id: r.id, service_def_id: r.service_def_id, service_name: byId("services", r.service_def_id).name, points_cost: r.points_cost, affordable: bal >= r.points_cost }));
+});
+
+// orders
+on("POST", "/orders", ({ b }) => {
+  const uid = needCustomer();
+  if ((b.offer_id == null) === (b.product_id == null)) fail(422, "اختر خدمة أو منتج واحد");
+  const opt = b.delivery_option ?? "pickup";
+  if (b.offer_id && opt !== "pickup") fail(422, "التوصيل للمنتجات فقط");
+  if (b.product_id && b.use_points) fail(422, "النقاط تُستبدل بخدمات أجرة اليد فقط");
+  if (opt !== "pickup" && String(b.delivery_address ?? "").trim().length < 5) fail(422, "اكتب عنوان التوصيل");
+  const car = byId("cars", b.car_id);
+  if (!car || car.user_id !== uid) fail(422, "سجّل سيارتك أول");
+  if (db.orders.filter((o: Any) => o.user_id === uid && ["pending_confirm", "confirmed", "in_progress"].includes(o.status)).length >= 10)
+    fail(429, "عندك طلبات مفتوحة كثير، أنهِ بعضها أول");
+  const o: Any = { id: 0, user_id: uid, car_id: car.id, car_summary: carSummary(car), quantity: Number(b.quantity ?? 1), delivery_option: opt,
+    payment_method: b.payment_method ?? "cash", appointment_at: b.appointment_at ?? null, labor_price: 0, parts_price: 0, delivery_fee: 0,
+    points_discount: 0, warranty_days: 0, status: "pending_confirm", payment_status: "unpaid", delivered_at: null, created_at: now(),
+    cancel_reason: "", points_awarded: false, offer_id: null, product_id: null,
+    delivery_address: opt !== "pickup" ? maskContacts(String(b.delivery_address).trim()) : "" };
+  let redemption: Any | null = null;
+  let partner: Any;
+  if (b.offer_id) {
+    const off = byId("offers", b.offer_id);
+    partner = off && byId("partners", off.partner_id);
+    if (!off || !off.active || !partner?.active) fail(404, "العرض غير متاح");
+    const sd = byId("services", off.service_def_id);
+    Object.assign(o, { partner_id: partner.id, offer_id: off.id, title: sd.name, labor_price: off.price, warranty_days: off.warranty_days, quantity: 1 });
+    if (b.use_points) {
+      const reward = rewardFor(sd.id, car.brand_id);
+      if (!reward) fail(422, "هذي الخدمة ما تُستبدل بالنقاط");
+      if (pointsBalance(uid) < reward.points_cost) fail(422, "نقاطك ما تكفي");
+      o.points_discount = off.price;
+      redemption = { reward, payout: off.price * S.redemption_share };
+    }
+  } else {
+    const pr = byId("products", b.product_id);
+    partner = pr && byId("partners", pr.partner_id);
+    if (!pr || !pr.active || !partner?.active) fail(404, "المنتج غير متاح");
+    if (pr.stock < o.quantity) fail(409, "الكمية غير متوفرة");
+    pr.stock -= o.quantity;
+    Object.assign(o, { partner_id: partner.id, product_id: pr.id, title: pr.name, parts_price: Math.round(pr.price * o.quantity * 100) / 100,
+      warranty_days: pr.warranty_days, delivery_fee: { pickup: 0, to_workshop: S.fee_to_workshop, to_customer: S.fee_to_customer }[opt as "pickup"] });
+  }
+  o.commission_rate = partner.kind === "workshop" ? S.commission_workshop : S.commission_shop;
+  recompute(o);
+  o.id = newId("orders");
+  db.orders.push(o);
+  if (redemption) {
+    db.points.push({ id: newId("points"), user_id: uid, points: -redemption.reward.points_cost, reason: "استبدال نقاط", order_id: o.id, created_at: now() });
+    db.redemptions.push({ id: newId("redemptions"), order_id: o.id, points: redemption.reward.points_cost, platform_payout: Math.round(redemption.payout * 100) / 100 });
+  }
+  return orderView(o, "customer");
+});
+on("GET", "/orders", () => {
+  if (!who) fail(401, "سجّل دخولك");
+  return db.orders.filter((o: Any) => (who!.role === "customer" ? o.user_id : o.partner_id) === who!.id)
+    .sort((a: Any, b: Any) => b.id - a.id).map((o: Any) => orderView(o, who!.role));
+});
+on("GET", "/orders/:id", ({ p }) => orderView(loadOrder(Number(p[0])), who!.role));
+const steps: Record<string, [string[], string]> = {
+  confirm: [["pending_confirm"], "confirmed"], start: [["confirmed"], "in_progress"], deliver: [["confirmed", "in_progress"], "delivered"],
+};
+for (const action of Object.keys(steps))
+  on("POST", `/orders/:id/${action}`, ({ p, b }) => {
+    needPartner();
+    const o = loadOrder(Number(p[0]));
+    const [from, to] = steps[action];
+    if (!from.includes(o.status)) fail(409, "ما يمديك تسوي هالخطوة الحين");
+    o.status = to;
+    if (action === "confirm" && b?.appointment_at) o.appointment_at = b.appointment_at;
+    if (to === "delivered") { o.delivered_at = now(); awardPoints(o); }
+    return orderView(o, "partner");
+  });
+on("POST", "/orders/:id/cash-received", ({ p }) => {
+  needPartner();
+  const o = loadOrder(Number(p[0]));
+  if (o.payment_method !== "cash" || o.status === "cancelled") fail(409, "هذا الطلب ما يندفع كاش");
+  o.payment_status = "paid";
+  awardPoints(o);
+  return orderView(o, "partner");
+});
+on("POST", "/orders/:id/cancel", ({ p, b }) => {
+  const o = loadOrder(Number(p[0]));
+  if (!["pending_confirm", "confirmed"].includes(o.status)) fail(409, "ما يمديك تلغي بعد ما بدأ الشغل، كلم الورشة بالمحادثة");
+  Object.assign(o, { status: "cancelled", cancel_reason: String(b?.reason ?? "").trim() });
+  if (o.product_id) byId("products", o.product_id).stock += o.quantity;
+  const red = db.redemptions.find((r: Any) => r.order_id === o.id);
+  if (red) db.points.push({ id: newId("points"), user_id: o.user_id, points: red.points, reason: "إرجاع نقاط طلب ملغي", order_id: o.id, created_at: now() });
+  return orderView(o, who!.role);
+});
+const msgOut = (m: Any) => ({ id: m.id, from: m.sender_role, body: m.body, at: m.created_at });
+on("GET", "/orders/:id/messages", ({ p }) => {
+  const o = loadOrder(Number(p[0]));
+  return db.messages.filter((m: Any) => m.order_id === o.id).map(msgOut);
+});
+on("POST", "/orders/:id/messages", ({ p, b }) => {
+  const o = loadOrder(Number(p[0]));
+  if (o.status === "cancelled") fail(409, "الطلب ملغي");
+  const text = String(b.body ?? "").trim();
+  if (!text) fail(422, "اكتب رسالة");
+  const m = { id: newId("messages"), order_id: o.id, sender_role: who!.role, body: maskContacts(text).slice(0, 1000), created_at: now() };
+  db.messages.push(m);
+  return msgOut(m);
+});
+on("POST", "/orders/:id/review", ({ p, b }) => {
+  needCustomer();
+  const o = loadOrder(Number(p[0]));
+  if (o.status !== "delivered" || o.payment_status !== "paid") fail(409, "التقييم يفتح بعد الدفع والتسليم");
+  if (db.reviews.some((r: Any) => r.order_id === o.id)) fail(409, "قيّمت هذا الطلب من قبل");
+  db.reviews.push({ id: newId("reviews"), order_id: o.id, partner_id: o.partner_id, dealing: b.dealing, quality: b.quality, timeliness: b.timeliness, comment: maskContacts(b.comment ?? "") });
+  return { ok: true };
+});
+on("POST", "/orders/:id/warranty-review", () => fail(409, "تقييم الضمان يفتح بعد ما تخلص مدة الضمان"));
+on("POST", "/orders/:id/report", ({ p, b }) => {
+  loadOrder(Number(p[0]));
+  if (String(b.reason ?? "").trim().length < 3) fail(422, "اكتب السبب");
+  return { ok: true };
+});
+on("POST", "/orders/:id/addons", ({ p, b }) => {
+  needPartner();
+  const o = loadOrder(Number(p[0]));
+  if (!["confirmed", "in_progress"].includes(o.status) || o.payment_status !== "unpaid") fail(409, "الإضافة تكون قبل التسليم والدفع");
+  if (db.addons.filter((a: Any) => a.order_id === o.id && a.status === "pending").length >= 5) fail(429, "فيه إضافات تنتظر رد العميل");
+  if (String(b.title ?? "").trim().length < 2 || !(Number(b.price) > 0)) fail(422, "اكتب الإضافة وسعرها");
+  db.addons.push({ id: newId("addons"), order_id: o.id, kind: b.kind, title: maskContacts(b.title.trim()), price: Math.round(Number(b.price) * 100) / 100,
+    reason: maskContacts(String(b.reason ?? "").trim()), status: "pending" });
+  return orderView(o, "partner");
+});
+on("POST", "/orders/:id/addons/:aid/:decision", ({ p }) => {
+  needCustomer();
+  const o = loadOrder(Number(p[0]));
+  const a = byId("addons", Number(p[1]));
+  if (!a || a.order_id !== o.id) fail(404, "غير موجود");
+  if (a.status !== "pending" || o.status === "cancelled" || o.payment_status !== "unpaid") fail(409, "ما يمديك تغير هالإضافة الحين");
+  a.status = p[2] === "accept" ? "accepted" : "rejected";
+  if (a.status === "accepted") {
+    if (a.kind === "labor") o.labor_price += a.price; else o.parts_price += a.price;
+    recompute(o);
+  }
+  return orderView(o, "customer");
+});
+on("POST", "/orders/:id/pay", () => fail(409, "الدفع الإلكتروني غير مفعل في نسخة التجربة"));
+on("POST", "/push-token", () => ({ ok: true }));
+
+// partner
+const me = () => byId("partners", needPartner());
+on("GET", "/partner/me", () => {
+  const pt = me();
+  return { id: pt.id, code: pt.code, name: pt.legal_name, kind: pt.kind, area_id: pt.area_id, google_rating: pt.google_rating, ...ratings(pt.id) };
+});
+on("GET", "/partner/stats", () => {
+  const pid = needPartner();
+  const orders = db.orders.filter((o: Any) => o.partner_id === pid);
+  const done = orders.filter((o: Any) => o.status === "delivered" && o.payment_status === "paid");
+  const sales = done.reduce((s: number, o: Any) => s + o.total, 0);
+  const commission = done.reduce((s: number, o: Any) => s + o.total * o.commission_rate, 0);
+  const payouts = db.redemptions.filter((r: Any) => orders.some((o: Any) => o.id === r.order_id && o.status === "delivered")).reduce((s: number, r: Any) => s + r.platform_payout, 0);
+  const count = (st: string) => orders.filter((o: Any) => o.status === st).length;
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  return { new: count("pending_confirm"), confirmed: count("confirmed"), in_progress: count("in_progress"), delivered: count("delivered"),
+    cancelled: count("cancelled"), sales: r2(sales), commission: r2(commission), points_payouts_from_terbas: r2(payouts), net: r2(sales - commission + payouts) };
+});
+on("GET", "/partner/offers", () => {
+  const pid = needPartner();
+  return db.offers.filter((o: Any) => o.partner_id === pid).map((o: Any) => ({ id: o.id, service_def_id: o.service_def_id,
+    service_name: byId("services", o.service_def_id).name, price: o.price, duration_days: o.duration_days, warranty_days: o.warranty_days,
+    includes: o.includes, excludes: o.excludes, active: o.active }));
+});
+on("POST", "/partner/offers", ({ b }) => {
+  if (me().kind !== "workshop") fail(403, "الخدمات للورش فقط");
+  if (!byId("services", b.service_def_id)) fail(422, "الخدمة غير موجودة");
+  const o = { includes: "", excludes: "", fits_brand_id: null, fits_cylinders: null, fits_fuel: null, duration_days: 1, warranty_days: 30, active: true,
+    ...b, id: newId("offers"), partner_id: needPartner() };
+  db.offers.push(o);
+  return { id: o.id };
+});
+const ownOffer = (id: number) => { const o = byId("offers", id); return o && o.partner_id === needPartner() ? o : fail(404, "غير موجود"); };
+on("PUT", "/partner/offers/:id", ({ p, b }) => { Object.assign(ownOffer(Number(p[0])), b); return { ok: true }; });
+on("DELETE", "/partner/offers/:id", ({ p }) => { ownOffer(Number(p[0])).active = false; return { ok: true }; });
+on("GET", "/partner/price-board", ({ q }) => {
+  if (me().kind !== "workshop") fail(403, "الخدمات للورش فقط");
+  const cats = catAndKids(Number(q.category_id));
+  const mine = new Map(db.offers.filter((o: Any) => o.partner_id === who!.id && o.fits_brand_id === null && o.active).map((o: Any) => [o.service_def_id, o]));
+  return db.services.filter((s: Any) => cats.includes(s.category_id)).map((s: Any) => {
+    const o = mine.get(s.id) as Any | undefined;
+    return { service_def_id: s.id, name: s.name, price: o?.price ?? null, duration_days: o?.duration_days ?? null, warranty_days: o?.warranty_days ?? null };
+  });
+});
+on("POST", "/partner/offers/bulk", ({ b }) => {
+  if (me().kind !== "workshop") fail(403, "الخدمات للورش فقط");
+  let saved = 0, stopped = 0;
+  for (const r of b.rows ?? []) {
+    let o = db.offers.find((x: Any) => x.partner_id === who!.id && x.fits_brand_id === null && x.service_def_id === r.service_def_id);
+    if (r.price === null || r.price === undefined) {
+      if (o?.active) { o.active = false; stopped++; }
+      continue;
+    }
+    if (!o) {
+      o = { id: newId("offers"), partner_id: who!.id, service_def_id: r.service_def_id, includes: "", excludes: "", fits_brand_id: null, fits_cylinders: null, fits_fuel: null };
+      db.offers.push(o);
+    }
+    Object.assign(o, { price: Number(r.price), duration_days: b.duration_days ?? 1, warranty_days: b.warranty_days ?? 30, active: true });
+    saved++;
+  }
+  return { saved, stopped };
+});
+const ownProduct = (id: number) => { const x = byId("products", id); return x && x.partner_id === needPartner() ? x : fail(404, "غير موجود"); };
+on("GET", "/partner/products", () => {
+  const pid = needPartner();
+  return db.products.filter((x: Any) => x.partner_id === pid).map((x: Any) => ({ id: x.id, kind: x.kind, name: x.name, brand: x.brand, price: x.price,
+    stock: x.stock, active: x.active, image_url: x.image_url }));
+});
+on("POST", "/partner/products", ({ b }) => {
+  if (me().kind === "workshop") fail(403, "المنتجات للمحلات فقط");
+  if (!String(b.name ?? "").trim()) fail(422, "اكتب اسم المنتج");
+  const x = { grade: "", part_number: "", brand: "", warranty_days: 0, fits_brand_id: null, fits_model_id: null, fits_generation_id: null, stock: 0,
+    active: true, image_url: null, ...b, id: newId("products"), partner_id: needPartner() };
+  db.products.push(x);
+  return { id: x.id };
+});
+on("PATCH", "/partner/products/bulk", ({ b }) => {
+  const rows = (b.rows ?? []).map((r: Any) => [ownProduct(r.id), r]);
+  for (const [x, r] of rows) for (const k of ["price", "stock", "active"]) if (r[k] !== undefined && r[k] !== null) x[k] = r[k];
+  return { updated: rows.length };
+});
+on("GET", "/partner/products/:id", ({ p }) => { const { partner_id, ...rest } = ownProduct(Number(p[0])); return rest; });
+on("PUT", "/partner/products/:id", ({ p, b }) => { Object.assign(ownProduct(Number(p[0])), b); return { ok: true }; });
+on("DELETE", "/partner/products/:id", ({ p }) => { ownProduct(Number(p[0])).active = false; return { ok: true }; });
+on("POST", "/partner/products/:id/duplicate", ({ p }) => {
+  const x = ownProduct(Number(p[0]));
+  const y = { ...x, id: newId("products"), stock: 0, image_url: null };
+  db.products.push(y);
+  return { id: y.id };
+});
+export function demoImage(productId: number, uri: string) {
+  ownProduct(productId).image_url = uri;
+  return { image_url: uri };
+}
+
+// ---------- entry ----------
+export function setDemoToken(t: string | null) { who = t ? tokens[t] ?? null : null; }
+
+export async function demoApi(method: string, path: string, query: Any = {}, body: Any = {}) {
+  await new Promise((r) => setTimeout(r, 120)); // feel like a network call
+  const parts = path.split("?")[0].split("/").filter(Boolean);
+  for (const [m, pattern, h] of routes) {
+    if (m !== method) continue;
+    const pp = pattern.split("/").filter(Boolean);
+    if (pp.length !== parts.length) continue;
+    const params: string[] = [];
+    if (pp.every((seg, i) => (seg.startsWith(":") ? (params.push(decodeURIComponent(parts[i])), true) : seg === parts[i])))
+      return JSON.parse(JSON.stringify(h({ m, q: query, b: body ?? {}, p: params })));
+  }
+  return fail(404, "غير موجود");
+}

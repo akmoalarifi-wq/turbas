@@ -4,14 +4,16 @@ import * as Notifications from "expo-notifications";
 import { Platform } from "react-native";
 import { api } from "./api";
 
-Notifications.setNotificationHandler({
-  handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false }),
-});
+if (Platform.OS !== "web") {
+  Notifications.setNotificationHandler({
+    handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false }),
+  });
+}
 
 /** Ask for permission and send this device's push token to the server. Never throws. */
 export async function registerForPush() {
   try {
-    if (!Device.isDevice) return;
+    if (Platform.OS === "web" || !Device.isDevice) return;
     if (Platform.OS === "android") {
       await Notifications.setNotificationChannelAsync("orders", { name: "الطلبات", importance: Notifications.AndroidImportance.HIGH });
     }

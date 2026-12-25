@@ -4,10 +4,10 @@ import { I18nManager } from "react-native";
 import { AuthProvider } from "../lib/auth";
 import { C } from "../components/ui";
 
-if (!I18nManager.isRTL) {
-  I18nManager.allowRTL(true);
-  I18nManager.forceRTL(true); // takes effect after the first restart
-}
+// Screens lay themselves out right-to-left (row-reverse, textAlign right), so keep the system
+// layout direction fixed. Forcing RTL here would flip them back after the app's first restart.
+I18nManager.allowRTL(false);
+I18nManager.forceRTL(false);
 
 export default function RootLayout() {
   return (

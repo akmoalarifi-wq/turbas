@@ -15,7 +15,11 @@ module.exports = ({ config }) => {
     ios: { ...config.ios, bundleIdentifier: id },
     android: { ...config.android, package: id },
     // only the partner app uploads product photos
-    plugins: partner ? config.plugins : config.plugins.filter((p) => (Array.isArray(p) ? p[0] : p) !== "expo-image-picker"),
+    plugins: (partner ? config.plugins : config.plugins.filter((p) => (Array.isArray(p) ? p[0] : p) !== "expo-image-picker"))
+      // the browser demo is one file, so no lazy-loaded route chunks
+      .map((p) => (p === "expo-router" && process.env.EXPO_PUBLIC_DEMO === "1" ? ["expo-router", { asyncRoutes: false }] : p)),
     extra: { ...config.extra, variant: partner ? "partner" : "customer" },
+    // browser demo build: one page, no server rendering
+    web: { ...config.web, output: "single", name: partner ? "ترباس للأعمال" : "ترباس" },
   };
 };

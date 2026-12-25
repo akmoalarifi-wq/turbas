@@ -1,4 +1,9 @@
 import * as SecureStore from "expo-secure-store";
+import { Platform } from "react-native";
+import { demoApi, demoImage, DemoError, setDemoToken } from "./demo";
+
+// Demo build (EXPO_PUBLIC_DEMO=1): no server, sample data in memory, for trying the app in a browser.
+export const DEMO = process.env.EXPO_PUBLIC_DEMO === "1";
 
 // Set EXPO_PUBLIC_API_URL per build (e.g. https://api.terbas.sa). Must be https outside local dev.
 export const API_URL = (process.env.EXPO_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
@@ -9,19 +14,28 @@ export type Role = "customer" | "partner";
 let token: string | null = null;
 let onSignedOut: (() => void) | null = null;
 
+// SecureStore doesn't exist on web; the demo keeps the session in memory only.
+const mem: Record<string, string> = {};
+const store = Platform.OS === "web"
+  ? { getItemAsync: async (k: string) => mem[k] ?? null, setItemAsync: async (k: string, v: string) => { mem[k] = v; },
+      deleteItemAsync: async (k: string) => { delete mem[k]; } }
+  : SecureStore;
+
 export async function loadSession(): Promise<{ token: string | null; role: Role }> {
-  token = await SecureStore.getItemAsync(TOKEN_KEY);
-  const role = ((await SecureStore.getItemAsync(ROLE_KEY)) as Role) || "customer";
+  token = await store.getItemAsync(TOKEN_KEY);
+  if (DEMO) setDemoToken(token);
+  const role = ((await store.getItemAsync(ROLE_KEY)) as Role) || "customer";
   return { token, role };
 }
 export async function saveSession(t: string | null, role: Role = "customer") {
   token = t;
+  if (DEMO) setDemoToken(t);
   if (t) {
-    await SecureStore.setItemAsync(TOKEN_KEY, t);
-    await SecureStore.setItemAsync(ROLE_KEY, role);
+    await store.setItemAsync(TOKEN_KEY, t);
+    await store.setItemAsync(ROLE_KEY, role);
   } else {
-    await SecureStore.deleteItemAsync(TOKEN_KEY);
-    await SecureStore.deleteItemAsync(ROLE_KEY);
+    await store.deleteItemAsync(TOKEN_KEY);
+    await store.deleteItemAsync(ROLE_KEY);
   }
 }
 export function setSignedOutHandler(fn: () => void) {
@@ -37,6 +51,15 @@ export class ApiError extends Error {
 type Query = Record<string, string | number | boolean | undefined | null>;
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; query?: Query } = {}): Promise<T> {
+  if (DEMO) {
+    try {
+      const q = Object.fromEntries(Object.entries(opts.query ?? {}).filter(([, v]) => v !== undefined && v !== null && v !== ""));
+      return (await demoApi(opts.method ?? (opts.body ? "POST" : "GET"), path, q, opts.body as Record<string, any>)) as T;
+    } catch (e) {
+      if (e instanceof DemoError) throw new ApiError(e.status, e.message);
+      throw e;
+    }
+  }
   const qs = opts.query
     ? "?" + Object.entries(opts.query).filter(([, v]) => v !== undefined && v !== null && v !== "")
         .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&")
@@ -69,6 +92,7 @@ export const STATUS: Record<string, string> = {
 };
 
 export async function uploadImage(path: string, uri: string, mime = "image/jpeg") {
+  if (DEMO) return demoImage(Number(path.split("/")[3]), uri);
   const form = new FormData();
   form.append("file", { uri, name: "photo.jpg", type: mime } as unknown as Blob);
   const res = await fetch(`${API_URL}/api/v1${path}`, {
@@ -78,4 +102,4 @@ export async function uploadImage(path: string, uri: string, mime = "image/jpeg"
   if (!res.ok) throw new ApiError(res.status, typeof data?.detail === "string" ? data.detail : "ما انرفعت الصورة");
   return data as { image_url: string };
 }
-export const mediaUrl = (u: string | null | undefined) => (u ? (u.startsWith("http") ? u : API_URL + u) : null);
+export const mediaUrl = (u: string | null | undefined) => (u ? (/^(https?|blob|data):/.test(u) ? u : API_URL + u) : null);
