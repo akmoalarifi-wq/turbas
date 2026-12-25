@@ -8,7 +8,7 @@ const icon = (e: string) => ({ focused }: { focused: boolean }) => <Text style={
 
 /** Bottom tabs. Declared right-to-left so the first tab sits on the right. */
 export default function TabsLayout() {
-  const { partner } = useAuth();
+  const { partner, me } = useAuth();
   const shop = partner && partner.kind !== "workshop";
   const hide = { href: null } as const;
   return (
@@ -16,6 +16,7 @@ export default function TabsLayout() {
       tabBarLabelStyle: { fontSize: 12 }, sceneStyle: { backgroundColor: C.bg } }}>
       {/* customer app */}
       <Tabs.Screen name="account" options={IS_PARTNER_APP ? hide : { title: "حسابي", tabBarIcon: icon("👤") }} />
+      <Tabs.Screen name="company" options={!IS_PARTNER_APP && me?.company ? { title: "شركتي", tabBarIcon: icon("🏢") } : hide} />
       <Tabs.Screen name="chats" options={{ title: "المحادثات", tabBarIcon: icon("💬") }} />
       <Tabs.Screen name="orders" options={IS_PARTNER_APP ? hide : { title: "طلباتي", tabBarIcon: icon("📋") }} />
       <Tabs.Screen name="home" options={IS_PARTNER_APP ? hide : { title: "ترباس", tabBarLabel: "الرئيسية", tabBarIcon: icon("🏠") }} />

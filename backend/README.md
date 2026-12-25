@@ -35,3 +35,12 @@ pytest -q
 - Payment gateway (Apple Pay, Tamara, Tabby) via a SAMA-licensed provider; webhooks set `payment_status`.
 - A managed PostgreSQL with daily backups (and a run of the tests against it).
 - Image upload for products, push notifications, delivery fees (25/35 SAR copied from v1, to confirm).
+
+
+## Before launch: wallets and SAMA
+
+Prepaid wallets (companies and individuals) hold customers' money that can only be spent on Terbas (closed loop,
+no cash-out). Holding prepaid balances may need a review by SAMA (Saudi Central Bank) before launch, depending on the
+amounts and how top-ups are collected. Get advice before turning wallets on in production. Top-up bonuses are paid
+from Terbas's commission, never from the loyalty fund. SADAD bills need a payment provider that issues them; until then
+top-ups are confirmed by hand in the admin panel after the money arrives.

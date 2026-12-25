@@ -17,7 +17,7 @@ def utcnow() -> datetime:
 PARTNER_KINDS = ("workshop", "parts", "tires", "batteries", "oils")
 PRODUCT_KINDS = ("parts", "tires", "batteries", "oils")
 DELIVERY_OPTIONS = ("pickup", "to_workshop", "to_customer")
-PAYMENT_METHODS = ("cash", "apple_pay", "tamara", "tabby")
+PAYMENT_METHODS = ("cash", "mada", "apple_pay", "stc_pay", "tamara", "tabby", "wallet", "company")
 
 
 class Area(Base):
@@ -29,6 +29,23 @@ class Area(Base):
 
 
 # ---------- people ----------
+class Company(Base):
+    """A fleet customer: its cars, people, budget and how it pays."""
+    __tablename__ = "companies"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    cr_number: Mapped[str] = mapped_column(String(20), default="")
+    vat_number: Mapped[str] = mapped_column(String(15), default="")
+    billing: Mapped[str] = mapped_column(String(10), default="prepaid")  # prepaid (wallet) | monthly (pays end of month)
+    credit_limit: Mapped[float] = mapped_column(Float, default=0)  # monthly billing: how far the account may go below zero
+    approval_limit: Mapped[float] = mapped_column(Float, default=500)  # orders above this wait for the manager
+    monthly_budget: Mapped[float] = mapped_column(Float, default=0)  # 0 = none
+    annual_budget: Mapped[float] = mapped_column(Float, default=0)
+    auto_assign: Mapped[bool] = mapped_column(Boolean, default=False)  # pick the best-rated workshop for them
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -38,6 +55,8 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     suspended_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # repeated no-shows
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, index=True)
+    company_role: Mapped[str] = mapped_column(String(10), default="")  # manager | member
 
     cars: Mapped[list["Car"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
@@ -98,6 +117,8 @@ class Car(Base):
     cylinders: Mapped[int] = mapped_column(Integer)
     fuel: Mapped[str] = mapped_column(String(16))  # petrol | diesel | hybrid | electric
     color: Mapped[str] = mapped_column(String(30), default="")
+    plate: Mapped[str] = mapped_column(String(20), default="")  # fleets tell cars apart by plate
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, index=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
 
     user: Mapped[User] = relationship(back_populates="cars")
@@ -223,6 +244,11 @@ class Order(Base):
     duration_days: Mapped[float] = mapped_column(Float, default=0)  # the workshop's stated time for the job
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     no_show: Mapped[bool] = mapped_column(Boolean, default=False)  # the workshop says the customer never came
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, index=True)
+    approval: Mapped[str] = mapped_column(String(10), default="")  # "" | pending | approved | rejected (fleet manager)
+    tow: Mapped[bool] = mapped_column(Boolean, default=False)  # tow truck takes the car to the workshop and back
+    tow_fee: Mapped[float] = mapped_column(Float, default=0)
+    tow_address: Mapped[str] = mapped_column(String(300), default="")
     warranty_days: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(20), default="pending_confirm", index=True)
     payment_method: Mapped[str] = mapped_column(String(16), default="cash")
@@ -431,3 +457,31 @@ class RateSetting(Base):
     key: Mapped[str] = mapped_column(String(40), primary_key=True)
     value: Mapped[float] = mapped_column(Float)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class WalletEntry(Base):
+    """Prepaid credit for a company or a person, usable only on Terbas (closed loop).
+    Top-ups are confirmed by the admin after the money arrives; the bonus comes out of Terbas's commission."""
+    __tablename__ = "wallet_entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_type: Mapped[str] = mapped_column(String(10), index=True)  # company | user
+    owner_id: Mapped[int] = mapped_column(Integer, index=True)
+    amount: Mapped[float] = mapped_column(Float)  # + top-up / bonus / refund, - spend
+    kind: Mapped[str] = mapped_column(String(10))  # topup | bonus | spend | refund | payment (monthly settle)
+    note: Mapped[str] = mapped_column(String(200), default="")
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class TopupRequest(Base):
+    """A customer or company says it transferred money; the admin confirms when it arrives."""
+    __tablename__ = "topup_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_type: Mapped[str] = mapped_column(String(10))
+    owner_id: Mapped[int] = mapped_column(Integer, index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    method: Mapped[str] = mapped_column(String(10), default="transfer")  # transfer | sadad | card
+    reference: Mapped[str] = mapped_column(String(40), default="")  # SADAD bill number from the payment provider, later
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # pending | confirmed | rejected
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

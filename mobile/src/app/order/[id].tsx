@@ -11,7 +11,8 @@ type Order = { id: number; title: string; status: string; payment_status: string
   can_review_warranty: boolean; points_discount: number; payment_method: string;
   customer_name?: string; commission?: number; loyalty?: number; no_show?: boolean;
   cancel_request?: { status: string; reason: string; note: string } | null; cancel_reason?: string;
-  photos: Record<string, string>; photos_required: boolean; has_invoice: boolean; points_payout_from_terbas?: number; delivery_address?: string;
+  photos: Record<string, string>; photos_required: boolean; has_invoice: boolean;
+  tow?: boolean; tow_fee?: number; tow_address?: string; approval?: string; company?: boolean; points_payout_from_terbas?: number; delivery_address?: string;
   addons: Addon[]; note?: string };
 type Addon = { id: number; kind: "labor" | "parts"; title: string; price: number; reason: string; status: string };
 const PHOTO_SLOTS = [["old_before", "القديمة على السيارة"], ["old_after", "القديمة بعد الفك"],
@@ -29,7 +30,7 @@ function Rate({ label, v, set }: { label: string; v: number; set: (n: number) =>
 
 export default function OrderScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
-  const { role } = useAuth();
+  const { role, me } = useAuth();
   const isPartner = role === "partner";
   const [o, setO] = useState<Order | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -81,6 +82,19 @@ export default function OrderScreen() {
         <T>{STATUS[o.status] ?? o.status} · {sar(o.total)}{o.points_discount ? " (بالنقاط)" : ""}</T>
         <T muted>{o.car}{isPartner ? ` · العميل ${o.customer_name}` : ` · مقدم الخدمة ${o.provider_code}`}</T>
         {!!o.note && <T>{isPartner ? "ملاحظة العميل" : "ملاحظتك"}: {o.note}</T>}
+        {o.tow && <T>🚚 سطحة توصيل ورجعة{o.tow_address ? `: ${o.tow_address}` : ""} · {sar(o.tow_fee ?? 0)}</T>}
+        {o.company && isPartner && <T muted>طلب شركة، الدفع عن طريق ترباس.</T>}
+        {o.approval === "pending" && (
+          <View>
+            <T bold>ينتظر موافقة مسؤول الشركة</T>
+            {me?.company?.role === "manager" && (
+              <View style={{ flexDirection: "row-reverse" }}>
+                <Button title="موافق" onPress={() => act(() => api(`/orders/${id}/approval/approve`, { method: "POST" }))} />
+                <Button kind="ghost" title="رفض" onPress={() => act(() => api(`/orders/${id}/approval/reject`, { method: "POST" }))} />
+              </View>
+            )}
+          </View>
+        )}
         {isPartner && <T muted>العمولة {sar(o.commission ?? 0)}{o.loyalty ? ` · نقاط الولاء ${sar(o.loyalty)}` : ""}{o.points_payout_from_terbas ? ` · ترباس يدفع لك ${sar(o.points_payout_from_terbas)} عن النقاط` : ""} · الدفع {o.payment_status === "paid" ? "مستلم" : "غير مستلم"}</T>}
         {isPartner && o.status === "pending_confirm" && <Button title="قبول الطلب" onPress={() => act(() => api(`/orders/${id}/confirm`, { body: {} }))} />}
         {isPartner && o.status === "confirmed" && <Button title="بدأ الشغل" onPress={() => act(() => api(`/orders/${id}/start`, { method: "POST" }))} />}

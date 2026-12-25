@@ -15,6 +15,7 @@ const S = {
   commission_workshop: 0.15, commission_parts_commercial: 0.1, commission_genuine: 0.06, loyalty_workshop: 0.05, loyalty_shop: 0.02,
   point_value: 0.05, redemption_share: 0.5,
   no_show_limit: 3, no_show_suspend_days: 14,
+  wallet_bonus: 0.02, wallet_bonus_company: 0.02, wallet_bonus_company_transfer: 0.03, tow_fee: 150,
   fee_to_workshop: 25, fee_to_customer: 35, silver: 3000, platinum: 10000, silver_bonus: 0.1, platinum_bonus: 0.2,
 };
 
@@ -127,7 +128,7 @@ const tierFor = (spend: number) => spend >= S.platinum ? { tier: "platinum", tie
   : { tier: "normal", tier_name: "عادي", bonus: 0, next_at: S.silver };
 function awardPoints(o: Any) {
   if (o.points_awarded || o.status !== "delivered" || o.payment_status !== "paid") return;
-  if (!o.loyalty_rate) { o.points_awarded = true; return; }
+  if (!o.loyalty_rate || o.company_id) { o.points_awarded = true; return; } // company orders earn no personal points
   // points follow what the order paid into the loyalty fund: 1 per SAR at workshops, 1 per 2.5 SAR at shops
   const base = Math.floor((o.total * o.loyalty_rate) / S.point_value + 1e-9);
   const pts = base + Math.floor(base * tierFor(annualSpend(o.user_id)).bonus + 1e-9);
@@ -202,6 +203,7 @@ function orderView(o: Any, role: string) {
     delivery_fee: o.delivery_fee, points_discount: o.points_discount, total: o.total, warranty_days: o.warranty_days,
     car: o.car_summary, appointment_at: o.appointment_at, delivered_at: o.delivered_at, created_at: o.created_at,
     cancel_reason: o.cancel_reason, note: o.customer_note ?? "", no_show: !!o.no_show,
+    tow: !!o.tow, tow_fee: o.tow_fee ?? 0, approval: o.approval ?? "none", company: !!o.company_id,
     photos: o.photos ?? {}, photos_required: needsPhotos(o), has_invoice: o.status === "delivered" && o.payment_status === "paid",
     addons: db.addons.filter((a: Any) => a.order_id === o.id).map(({ id, kind, title, price, reason, status }: Any) => ({ id, kind, title, price, reason, status })),
   };
@@ -210,6 +212,7 @@ function orderView(o: Any, role: string) {
   if (role === "customer") {
     d.provider_code = p.code;
     d.delivery_address = o.delivery_address;
+    d.tow_address = o.tow_address ?? "";
     if (confirmed) d.provider_map_url = p.map_url;
     d.can_review = o.status === "delivered" && o.payment_status === "paid" && !db.reviews.some((r: Any) => r.order_id === o.id);
     d.can_review_warranty = false;
@@ -223,6 +226,7 @@ function orderView(o: Any, role: string) {
     const cr = [...db.cancel_requests].reverse().find((r: Any) => r.order_id === o.id);
     d.cancel_request = cr ? { status: cr.status, reason: cr.reason, note: "" } : null;
     if (o.delivery_address && confirmed) d.delivery_address = o.delivery_address;
+    if (o.tow && confirmed) d.tow_address = o.tow_address;
     d.points_payout_from_terbas = db.redemptions.find((r: Any) => r.order_id === o.id)?.platform_payout ?? 0;
   }
   return d;
@@ -233,10 +237,114 @@ const needsPhotos = (o: Any) => !!o.offer_id && isPartReplacement(byId("services
 const PHOTO_KINDS = ["old_before", "old_after", "new_before", "new_after"];
 function loadOrder(id: number) {
   const o = byId("orders", id);
-  const ok = o && ((who?.role === "customer" && o.user_id === who.id) || (who?.role === "partner" && o.partner_id === who.id));
+  const ok = o && ((who?.role === "customer" && (o.user_id === who.id || (!!o.company_id && o.company_id === userOf(who.id)?.company_id)))
+    || (who?.role === "partner" && o.partner_id === who.id && !["pending", "rejected"].includes(o.approval)));
   return ok ? o : fail(404, "الطلب غير موجود");
 }
-const recompute = (o: Any) => { o.total = Math.round((o.labor_price + o.parts_price + o.delivery_fee - o.points_discount) * 100) / 100; };
+const recompute = (o: Any) => { o.total = Math.round((o.labor_price + o.parts_price + o.delivery_fee + (o.tow_fee ?? 0) - o.points_discount) * 100) / 100; };
+
+// ---------- fleet and wallets ----------
+db.companies = []; db.wallet = []; db.topups = [];
+const r2 = (x: number) => Math.round(x * 100) / 100;
+const userOf = (uid: number) => byId("users", uid);
+const companyOf = (uid: number) => { const u = userOf(uid); return u?.company_id ? byId("companies", u.company_id) : null; };
+const carOk = (car: Any, uid: number) => !!car && (car.company_id ? car.company_id === userOf(uid)?.company_id : car.user_id === uid);
+const myCars = (uid: number) => db.cars.filter((c: Any) => carOk(c, uid));
+const walletOwner = (uid: number): [string, number] => { const c = companyOf(uid); return c ? ["company", c.id] : ["user", uid]; };
+const walletBalance = (t: string, id: number) => r2(db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reduce((a: number, e: Any) => a + e.amount, 0));
+const walletAdd = (t: string, id: number, amount: number, kind: string, note: string, order_id: number | null = null) =>
+  db.wallet.push({ id: newId("wallet"), owner_type: t, owner_id: id, amount: r2(amount), kind, note, order_id, created_at: now() });
+function walletCharge(uid: number, amount: number, orderId: number, note: string) {
+  if (amount <= 0) return;
+  const [t, id] = walletOwner(uid);
+  const floor = t === "company" && byId("companies", id).billing === "monthly" ? -byId("companies", id).credit_limit : 0;
+  if (walletBalance(t, id) - amount < floor - 1e-9) fail(402, "الرصيد ما يكفي. اشحن المحفظة أو اختر طريقة دفع ثانية");
+  walletAdd(t, id, -amount, "spend", note, orderId);
+}
+function walletRefund(o: Any) {
+  const spent = db.wallet.filter((e: Any) => e.order_id === o.id);
+  const net = -spent.reduce((a: number, e: Any) => a + e.amount, 0);
+  if (net > 0) walletAdd(spent[0].owner_type, spent[0].owner_id, net, "refund", "إرجاع طلب ملغي", o.id);
+}
+const companySpend = (cid: number, since: Date) => r2(db.orders.filter((o: Any) => o.company_id === cid && o.status !== "cancelled"
+  && !["pending", "rejected"].includes(o.approval) && Date.parse(o.created_at) >= since.getTime()).reduce((a: number, o: Any) => a + o.total, 0));
+const bonusRate = (t: string, method: string) => t === "company" ? (["transfer", "sadad"].includes(method) ? S.wallet_bonus_company_transfer : S.wallet_bonus_company) : S.wallet_bonus;
+const KIND_NAMES: Record<string, string> = { parts: "قطع غيار", tires: "كفرات", batteries: "بطاريات", oils: "زيوت" };
+function maintenance(cars: Any[]) {
+  const ids = cars.map((c) => c.id);
+  const orders = db.orders.filter((o: Any) => ids.includes(o.car_id) && o.status === "delivered")
+    .sort((a: Any, b: Any) => String(b.delivered_at).localeCompare(String(a.delivered_at)));
+  const perCar: Any = Object.fromEntries(cars.map((c) => [c.id, { car_id: c.id, label: carSummary(c), plate: c.plate ?? "", total: 0, count: 0, last_at: null }]));
+  const perSys: Record<string, number> = {};
+  const timeline: Any[] = [];
+  for (const o of orders) {
+    let system = "أخرى";
+    if (o.offer_id) {
+      const cat = byId("categories", byId("services", byId("offers", o.offer_id).service_def_id).category_id);
+      system = (cat.parent_id ? byId("categories", cat.parent_id) : cat).name;
+    } else if (o.product_id) system = KIND_NAMES[byId("products", o.product_id).kind] ?? system;
+    const cost = r2(o.total + o.points_discount);
+    const r = perCar[o.car_id];
+    r.total = r2(r.total + cost); r.count += 1; r.last_at = r.last_at ?? o.delivered_at;
+    perSys[system] = r2((perSys[system] ?? 0) + cost);
+    timeline.push({ order_id: o.id, car_id: o.car_id, title: o.title, system, paid: o.total, cost, at: o.delivered_at });
+  }
+  const carsOut = Object.values(perCar).sort((a: Any, b: Any) => b.total - a.total) as Any[];
+  return { cars: carsOut, systems: Object.entries(perSys).map(([name, total]) => ({ name, total })).sort((a, b) => b.total - a.total),
+    total: r2(carsOut.reduce((a, c) => a + c.total, 0)), timeline: timeline.slice(0, 100) };
+}
+// a sample company: the manager logs in with a number ending in 77, a driver with one ending in 78
+(function sampleCompany() {
+  const c = { id: newId("companies"), name: "شركة النقل السريع (تجربة)", billing: "prepaid", credit_limit: 0, approval_limit: 500,
+    monthly_budget: 8000, annual_budget: 80000, auto_assign: false };
+  db.companies.push(c);
+  const mgr = { id: newId("users"), name: "فهد", phone: "+966500000077", company_id: c.id, company_role: "manager" };
+  const drv = { id: newId("users"), name: "ماجد", phone: "+966500000078", company_id: c.id, company_role: "member" };
+  db.users.push(mgr, drv);
+  const model = (en: string) => db.models.find((m: Any) => m.name_en === en);
+  const mkCar = (en: string, year: number, plate: string, def: boolean) => {
+    const m = model(en);
+    const car = { id: newId("cars"), user_id: mgr.id, company_id: c.id, brand_id: m.brand_id, model_id: m.id, generation_id: null, year,
+      cylinders: 4, fuel: en === "Hilux" ? "diesel" : "petrol", color: "أبيض", is_default: def, plate };
+    db.cars.push(car);
+    return car;
+  };
+  const cars = [mkCar("Hilux", 2021, "أ ب ج 1234", true), mkCar("Hiace", 2019, "د هـ و 5678", false), mkCar("Camry", 2022, "ر س ص 9012", false)];
+  walletAdd("company", c.id, 10000, "topup", "تحويل بنكي");
+  walletAdd("company", c.id, 300, "bonus", "3%");
+  const wr = db.partners.find((p: Any) => p.code === "WR-1001").id;
+  const svc = (name: string) => db.offers.find((o: Any) => o.partner_id === wr && byId("services", o.service_def_id).name === name)
+    ?? db.offers.find((o: Any) => o.partner_id === wr);
+  const day = (n: number) => new Date(Date.now() - n * 86400000).toISOString();
+  const past: [Any, string, number][] = [[cars[0], "تغيير زيت المحرك", 40], [cars[0], "تغيير فحمات أمامية", 25], [cars[1], "فحص مكيف", 12],
+    [cars[2], "تغيير زيت المحرك", 8], [cars[1], "تغيير فحمات خلفية", 3]];
+  for (const [car, name, ago] of past) {
+    const off = svc(name);
+    const o = { id: newId("orders"), user_id: drv.id, company_id: c.id, car_id: car.id, car_summary: carSummary(car), partner_id: wr, offer_id: off.id,
+      product_id: null, title: byId("services", off.service_def_id).name, quantity: 1, delivery_option: "pickup", delivery_address: "",
+      payment_method: "company", payment_status: "paid", status: "delivered", labor_price: off.price, parts_price: 0, delivery_fee: 0,
+      points_discount: 0, total: off.price, commission_rate: S.commission_workshop, loyalty_rate: S.loyalty_workshop, approval: "none",
+      tow: false, tow_fee: 0, tow_address: "", duration_days: 1, confirmed_at: day(ago), no_show: false, warranty_days: off.warranty_days,
+      appointment_at: null, delivered_at: day(ago), created_at: day(ago), cancel_reason: "", points_awarded: true, customer_note: "",
+      photos: { old_before: "", old_after: "", new_before: "", new_after: "" } };
+    db.orders.push(o);
+    walletAdd("company", c.id, -o.total, "spend", o.title, o.id);
+  }
+  // one big job waiting for the manager's approval
+  const big = db.offers.filter((o: Any) => o.partner_id === wr && o.price > c.approval_limit && !o.fits_group && !o.fits_brand_id && !o.fits_model_id)
+    .sort((a: Any, b: Any) => a.price - b.price)[0];
+  if (big) {
+    const o = { id: newId("orders"), user_id: drv.id, company_id: c.id, car_id: cars[1].id, car_summary: carSummary(cars[1]), partner_id: wr,
+      offer_id: big.id, product_id: null, title: byId("services", big.service_def_id).name, quantity: 1, delivery_option: "pickup",
+      delivery_address: "", payment_method: "company", payment_status: "unpaid", status: "pending_confirm", labor_price: big.price,
+      parts_price: 0, delivery_fee: 0, points_discount: 0, total: big.price + S.tow_fee, commission_rate: S.commission_workshop,
+      loyalty_rate: S.loyalty_workshop, approval: "pending", tow: true, tow_fee: S.tow_fee, tow_address: "حي المصانع، مستودع الشركة",
+      duration_days: 1, confirmed_at: null, no_show: false, warranty_days: big.warranty_days, appointment_at: null, delivered_at: null,
+      created_at: now(), cancel_reason: "", points_awarded: false, customer_note: "الهايس يطلع دخان وقت التشغيل" };
+    db.orders.push(o);
+    walletAdd("company", c.id, -o.total, "spend", o.title, o.id);
+  }
+})();
 
 // ---------- routes ----------
 type Ctx = { m: string; q: Any; b: Any; p: string[] };
@@ -307,7 +415,7 @@ on("GET", "/offers", ({ q }) => offers(q));
 on("GET", "/offers/for-my-car", ({ q }) => {
   const uid = needCustomer();
   const car = byId("cars", q.car_id);
-  if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
+  if (!carOk(car, uid)) fail(404, "السيارة غير موجودة");
   return offers({ ...q, brand_id: car.brand_id, model_id: car.model_id, cylinders: car.cylinders, fuel: car.fuel });
 });
 on("GET", "/products", ({ q }) => {
@@ -336,14 +444,15 @@ on("GET", "/vehicles/generations", ({ q }) => db.generations.filter((g: Any) => 
 // me
 const carOut = (c: Any) => {
   const { id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default } = c;
-  return { label: carSummary(c), id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default };
+  return { label: carSummary(c), plate: c.plate ?? "", company: !!c.company_id, id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default };
 };
 on("GET", "/me", () => {
   const uid = needCustomer(), u = byId("users", uid), spend = annualSpend(uid);
   const susp = u.suspended_until && Date.parse(u.suspended_until) > Date.now() ? u.suspended_until : null;
   return { id: u.id, name: u.name, phone: u.phone, points: pointsBalance(uid), annual_spend: spend, ...tierFor(spend),
     suspended_until: susp, no_shows: db.orders.filter((o: Any) => o.user_id === uid && o.no_show).length,
-    has_car: db.cars.some((c: Any) => c.user_id === uid) };
+    has_car: myCars(uid).length > 0, wallet: walletBalance(...walletOwner(uid)),
+    company: u.company_id ? { id: u.company_id, name: byId("companies", u.company_id).name, role: u.company_role, billing: byId("companies", u.company_id).billing } : null };
 });
 on("PATCH", "/me", ({ b }) => { byId("users", needCustomer()).name = String(b.name ?? "").trim(); return { ok: true }; });
 on("DELETE", "/me", () => {
@@ -356,7 +465,7 @@ on("DELETE", "/me", () => {
 });
 on("GET", "/me/cars", () => {
   const uid = needCustomer();
-  return db.cars.filter((c: Any) => c.user_id === uid).sort((a: Any, b: Any) => Number(b.is_default) - Number(a.is_default) || a.id - b.id).map(carOut);
+  return myCars(uid).sort((a: Any, b: Any) => Number(b.is_default) - Number(a.is_default) || a.id - b.id).map(carOut);
 });
 on("POST", "/me/cars", ({ b }) => {
   const uid = needCustomer();
@@ -366,26 +475,27 @@ on("POST", "/me/cars", ({ b }) => {
     const g = byId("generations", b.generation_id);
     if (!g || g.model_id !== m.id || b.year < g.year_from || b.year > g.year_to) fail(422, "الجيل لا يطابق الموديل أو السنة");
   }
-  const mine = db.cars.filter((c: Any) => c.user_id === uid);
+  const mine = myCars(uid);
   const def = !!b.is_default || mine.length === 0;
   if (def) mine.forEach((c: Any) => (c.is_default = false));
-  const car = { id: newId("cars"), user_id: uid, brand_id: Number(b.brand_id), model_id: Number(b.model_id), generation_id: b.generation_id ?? null,
+  const car = { id: newId("cars"), user_id: uid, company_id: userOf(uid).company_id ?? null, plate: String(b.plate ?? "").trim().slice(0, 20), brand_id: Number(b.brand_id), model_id: Number(b.model_id), generation_id: b.generation_id ?? null,
     year: Number(b.year), cylinders: Number(b.cylinders), fuel: b.fuel, color: b.color ?? "", is_default: def };
   db.cars.push(car);
   return carOut(car);
 });
 on("DELETE", "/me/cars/:id", ({ p }) => {
   const uid = needCustomer(), car = byId("cars", Number(p[0]));
-  if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
+  if (!carOk(car, uid)) fail(404, "السيارة غير موجودة");
+  if (car.company_id && userOf(uid).company_role !== "manager") fail(403, "سيارات الشركة يحذفها المسؤول");
   db.cars = db.cars.filter((c: Any) => c !== car);
-  const rest = db.cars.filter((c: Any) => c.user_id === uid);
+  const rest = myCars(uid);
   if (car.is_default && rest.length) rest[0].is_default = true;
   return { ok: true };
 });
 on("POST", "/me/cars/:id/default", ({ p }) => {
   const uid = needCustomer(), car = byId("cars", Number(p[0]));
-  if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
-  db.cars.filter((c: Any) => c.user_id === uid).forEach((c: Any) => (c.is_default = false));
+  if (!carOk(car, uid)) fail(404, "السيارة غير موجودة");
+  myCars(uid).forEach((c: Any) => (c.is_default = false));
   car.is_default = true;
   return carOut(car);
 });
@@ -395,6 +505,66 @@ on("GET", "/me/points", () => {
     earn_rules: "نقطة عن كل ريال بالورش، ونقطة عن كل 2.5 ريال بالقطع والكفرات والبطاريات والزيوت", ...tierFor(spend), annual_spend: spend,
     log: db.points.filter((e: Any) => e.user_id === uid).reverse().map((e: Any) => ({ points: e.points, reason: e.reason, order_id: e.order_id, at: e.created_at })) };
 });
+on("GET", "/me/maintenance", () => maintenance(myCars(needCustomer())));
+on("GET", "/me/wallet", () => {
+  const uid = needCustomer(), [t, id] = walletOwner(uid);
+  return { balance: walletBalance(t, id), owner: t, bonus: { transfer: bonusRate(t, "transfer"), sadad: bonusRate(t, "sadad") },
+    entries: db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reverse().slice(0, 100)
+      .map((e: Any) => ({ amount: e.amount, kind: e.kind, note: e.note, order_id: e.order_id, at: e.created_at })),
+    pending_topups: db.topups.filter((x: Any) => x.owner_type === t && x.owner_id === id && x.status === "pending")
+      .map((x: Any) => ({ id: x.id, amount: x.amount, method: x.method, at: x.created_at })),
+    note: "الرصيد يُستخدم داخل ترباس بس، وما ينسحب نقد." };
+});
+on("POST", "/me/wallet/topup-request", ({ b }) => {
+  const uid = needCustomer(), [t, id] = walletOwner(uid);
+  if (t === "company" && userOf(uid).company_role !== "manager") fail(403, "شحن محفظة الشركة لمسؤول الشركة");
+  const amount = Number(b.amount), method = b.method ?? "transfer";
+  if (!(amount >= 50 && amount <= 500000)) fail(422, "أقل شحن 50 ريال");
+  if (["mada", "apple_pay", "stc_pay"].includes(method)) fail(409, "الشحن بمدى وApple Pay وSTC Pay يتفعّل بعد ربط مزود الدفع");
+  // in the demo the money "arrives" at once so you can see the bonus; in the real app the admin confirms it first
+  const bonus = r2(amount * bonusRate(t, method));
+  db.topups.push({ id: newId("topups"), owner_type: t, owner_id: id, amount, method, status: "confirmed", created_at: now() });
+  walletAdd(t, id, amount, "topup", method === "sadad" ? "فاتورة سداد" : "تحويل بنكي");
+  walletAdd(t, id, bonus, "bonus", `${Math.round(bonusRate(t, method) * 100)}%`);
+  return { id: db.topups.length, method, bonus_rate: bonusRate(t, method), bonus,
+    how: `بالتجربة انضاف المبلغ مباشرة مع ${bonus} ريال زيادة. بالتطبيق الحقيقي ${method === "sadad" ? "تطلع لك فاتورة سداد تدفعها من بنكك" : "تحوّل لحساب ترباس"} وأول ما يوصل المبلغ ينضاف.` };
+});
+// company dashboard
+const member = () => { const uid = needCustomer(), c = companyOf(uid); return c ? { u: userOf(uid), c } : fail(404, "حسابك مو تابع لشركة"); };
+const manager = () => { const m = member(); return m.u.company_role === "manager" ? m : fail(403, "هذي لمسؤول الشركة"); };
+on("GET", "/company", () => {
+  const { u, c } = member();
+  const d = new Date(), month = new Date(d.getFullYear(), d.getMonth(), 1), year = new Date(d.getFullYear(), 0, 1);
+  return { company: { id: c.id, name: c.name, billing: c.billing, approval_limit: c.approval_limit, monthly_budget: c.monthly_budget,
+      annual_budget: c.annual_budget, auto_assign: c.auto_assign, credit_limit: c.credit_limit },
+    me: { role: u.company_role }, spend: { month: companySpend(c.id, month), year: companySpend(c.id, year) },
+    wallet: walletBalance("company", c.id), maintenance: maintenance(db.cars.filter((x: Any) => x.company_id === c.id)),
+    pending_approvals: db.orders.filter((o: Any) => o.company_id === c.id && o.approval === "pending").reverse()
+      .map((o: Any) => ({ order_id: o.id, title: o.title, total: o.total, car: o.car_summary, by: userOf(o.user_id).name || "موظف", at: o.created_at })),
+    members: db.users.filter((x: Any) => x.company_id === c.id && x.phone).map((x: Any) => ({ id: x.id, name: x.name, phone: x.phone, role: x.company_role })) };
+});
+on("PATCH", "/company", ({ b }) => {
+  const { c } = manager();
+  for (const k of ["approval_limit", "monthly_budget", "annual_budget", "auto_assign"]) if (b[k] != null) c[k] = b[k];
+  return { ok: true };
+});
+on("POST", "/company/members", ({ b }) => {
+  const { c } = manager();
+  const digits = String(b.phone ?? "").replace(/\D/g, "").slice(-9);
+  if (!/^5\d{8}$/.test(digits)) fail(422, "رقم الجوال غلط");
+  let u = db.users.find((x: Any) => x.phone === "+966" + digits);
+  if (u?.company_id && u.company_id !== c.id) fail(409, "هالرقم تابع لشركة ثانية");
+  if (!u) { u = { id: newId("users"), name: String(b.name ?? "").trim(), phone: "+966" + digits }; db.users.push(u); }
+  Object.assign(u, { company_id: c.id, company_role: u.company_role === "manager" ? "manager" : "member" });
+  return { id: u.id };
+});
+on("DELETE", "/company/members/:id", ({ p }) => {
+  const { c } = manager(), u = byId("users", Number(p[0]));
+  if (!u || u.company_id !== c.id) fail(404, "غير موجود");
+  if (u.company_role === "manager") fail(409, "ما تقدر تشيل المسؤول");
+  Object.assign(u, { company_id: null, company_role: null });
+  return { ok: true };
+});
 const pointValue = () => S.point_value;
 const redemptionPoints = (reward: Any, labor: number) => Math.max(reward.points_cost, Math.ceil((labor * S.redemption_share) / pointValue() - 1e-9));
 function rewardFor(sdId: number, brandId: number) {
@@ -403,7 +573,7 @@ function rewardFor(sdId: number, brandId: number) {
 }
 on("GET", "/me/rewards", ({ q }) => {
   const uid = needCustomer(), car = byId("cars", q.car_id);
-  if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
+  if (!carOk(car, uid)) fail(404, "السيارة غير موجودة");
   const bal = pointsBalance(uid);
   const ids = [...new Set(db.rewards.map((r: Any) => r.service_def_id))] as number[];
   return ids.map((sid) => rewardFor(sid, car.brand_id)).filter(Boolean).map((r: Any) => ({
@@ -420,12 +590,14 @@ on("POST", "/orders", ({ b }) => {
   const opt = b.delivery_option ?? "pickup";
   if (b.offer_id && opt !== "pickup") fail(422, "التوصيل للمنتجات فقط");
   if (b.product_id && b.use_points) fail(422, "النقاط تُستبدل بخدمات أجرة اليد فقط");
+  if (b.tow && b.product_id) fail(422, "السطحة للورش بس");
+  if (b.tow && String(b.tow_address ?? "").trim().length < 5) fail(422, "اكتب وين السيارة عشان السطحة");
   if (opt !== "pickup" && String(b.delivery_address ?? "").trim().length < 5) fail(422, "اكتب عنوان التوصيل");
   const user = byId("users", uid);
   if (user.suspended_until && Date.parse(user.suspended_until) > Date.now())
     fail(403, `حسابك موقوف عن الطلبات لين ${user.suspended_until.slice(0, 10)} بسبب عدم الحضور أكثر من مرة. لو فيه خطأ كلم الدعم الفني من حسابك.`);
   const car = byId("cars", b.car_id);
-  if (!car || car.user_id !== uid) fail(422, "سجّل سيارتك أول");
+  if (!carOk(car, uid)) fail(422, "سجّل سيارتك أول");
   if (db.orders.filter((o: Any) => o.user_id === uid && ["pending_confirm", "confirmed", "in_progress"].includes(o.status)).length >= 10)
     fail(429, "عندك طلبات مفتوحة كثير، أنهِ بعضها أول");
   const o: Any = { id: 0, user_id: uid, car_id: car.id, car_summary: carSummary(car), quantity: Number(b.quantity ?? 1), delivery_option: opt,
@@ -433,7 +605,12 @@ on("POST", "/orders", ({ b }) => {
     points_discount: 0, warranty_days: 0, status: "pending_confirm", payment_status: "unpaid", delivered_at: null, created_at: now(),
     cancel_reason: "", points_awarded: false, offer_id: null, product_id: null,
     delivery_address: opt !== "pickup" ? maskContacts(String(b.delivery_address).trim()) : "",
-    customer_note: maskContacts(String(b.note ?? "").trim()).slice(0, 500) };
+    customer_note: maskContacts(String(b.note ?? "").trim()).slice(0, 500),
+    company_id: user.company_id ?? null, approval: "none", tow: !!b.tow, tow_fee: b.tow ? S.tow_fee : 0,
+    tow_address: b.tow ? maskContacts(String(b.tow_address).trim()) : "" };
+  const company = o.company_id ? byId("companies", o.company_id) : null;
+  if (company) o.payment_method = "company";
+  else if (o.payment_method === "company") fail(422, "طريقة الدفع غير متاحة");
   let redemption: Any | null = null;
   let partner: Any;
   if (b.offer_id) {
@@ -469,7 +646,13 @@ on("POST", "/orders", ({ b }) => {
   }
   o.no_show = false; o.confirmed_at = null;
   recompute(o);
+  if (company && user.company_role !== "manager") {
+    const d = new Date(), month = new Date(d.getFullYear(), d.getMonth(), 1);
+    const overBudget = company.monthly_budget && companySpend(company.id, month) + o.total > company.monthly_budget;
+    if (o.total > company.approval_limit || overBudget) o.approval = "pending";
+  }
   o.id = newId("orders");
+  if (["wallet", "company"].includes(o.payment_method)) walletCharge(uid, o.total, o.id, o.title);
   db.orders.push(o);
   if (redemption) {
     db.points.push({ id: newId("points"), user_id: uid, points: -redemption.cost, reason: "استبدال نقاط", order_id: o.id, created_at: now() });
@@ -477,14 +660,17 @@ on("POST", "/orders", ({ b }) => {
   }
   return orderView(o, "customer");
 });
+const visible = (o: Any) => who!.role === "customer"
+  ? (userOf(who!.id)?.company_id ? o.company_id === userOf(who!.id).company_id : o.user_id === who!.id)
+  : o.partner_id === who!.id && !["pending", "rejected"].includes(o.approval);
 on("GET", "/orders", () => {
   if (!who) fail(401, "سجّل دخولك");
-  return db.orders.filter((o: Any) => (who!.role === "customer" ? o.user_id : o.partner_id) === who!.id)
+  return db.orders.filter((o: Any) => visible(o))
     .sort((a: Any, b: Any) => b.id - a.id).map((o: Any) => orderView(o, who!.role));
 });
 on("GET", "/orders/conversations", () => {
   if (!who) fail(401, "سجّل دخولك");
-  const rows = db.orders.filter((o: Any) => (who!.role === "customer" ? o.user_id : o.partner_id) === who!.id).map((o: Any) => {
+  const rows = db.orders.filter((o: Any) => visible(o)).map((o: Any) => {
     const ms = db.messages.filter((m: Any) => m.order_id === o.id);
     const last = ms[ms.length - 1];
     const u = byId("users", o.user_id);
@@ -493,6 +679,15 @@ on("GET", "/orders/conversations", () => {
       last_message: last?.body ?? "", last_from: last?.sender_role ?? null, last_at: last?.created_at ?? o.created_at, has_messages: !!last };
   });
   return rows.sort((a: Any, b: Any) => Number(b.has_messages) - Number(a.has_messages) || b.last_at.localeCompare(a.last_at) || b.order_id - a.order_id);
+});
+on("POST", "/orders/:id/approval/:d", ({ p }) => {
+  const { c } = manager();
+  const o = byId("orders", Number(p[0]));
+  if (!o || o.company_id !== c.id) fail(404, "الطلب غير موجود");
+  if (o.approval !== "pending") fail(409, "هالطلب ما ينتظر موافقة");
+  if (p[1] === "approve") o.approval = "approved";
+  else { Object.assign(o, { approval: "rejected", status: "cancelled", cancel_reason: "رفضه مسؤول الشركة" }); walletRefund(o); }
+  return orderView(o, "customer");
 });
 on("GET", "/orders/:id", ({ p }) => orderView(loadOrder(Number(p[0])), who!.role));
 const steps: Record<string, [string[], string]> = {
@@ -507,7 +702,7 @@ for (const action of Object.keys(steps))
     if (to === "delivered" && needsPhotos(o) && PHOTO_KINDS.some((k) => !(o.photos ?? {})[k])) fail(409, "صوّر القطعة القديمة والجديدة (4 صور) قبل التسليم");
     o.status = to;
     if (action === "confirm") { o.confirmed_at = now(); if (b?.appointment_at) o.appointment_at = b.appointment_at; }
-    if (to === "delivered") { o.delivered_at = now(); awardPoints(o); }
+    if (to === "delivered") { o.delivered_at = now(); if (["wallet", "company"].includes(o.payment_method)) o.payment_status = "paid"; awardPoints(o); }
     return orderView(o, "partner");
   });
 on("POST", "/orders/:id/cash-received", ({ p }) => {
@@ -523,6 +718,7 @@ on("POST", "/orders/:id/cancel", ({ p, b }) => {
   if (who!.role === "partner" && o.status !== "pending_confirm") fail(409, "بعد ما قبلت الطلب ما تقدر تلغيه بنفسك. ارفع طلب إلغاء وفريق ترباس يراجعه");
   if (!["pending_confirm", "confirmed"].includes(o.status)) fail(409, "ما يمديك تلغي بعد ما بدأ الشغل، كلم الورشة بالمحادثة");
   Object.assign(o, { status: "cancelled", cancel_reason: String(b?.reason ?? "").trim() });
+  walletRefund(o);
   if (o.product_id) byId("products", o.product_id).stock += o.quantity;
   const red = db.redemptions.find((r: Any) => r.order_id === o.id);
   if (red) db.points.push({ id: newId("points"), user_id: o.user_id, points: red.points, reason: "إرجاع نقاط طلب ملغي", order_id: o.id, created_at: now() });
@@ -542,6 +738,7 @@ on("POST", "/orders/:id/no-show", ({ p }) => {
   const o = loadOrder(Number(p[0]));
   if (o.status !== "confirmed") fail(409, "عدم الحضور يكون لطلب مقبول وما بدأ شغله");
   Object.assign(o, { status: "cancelled", no_show: true, cancel_reason: "العميل ما حضر", updated_at: now() });
+  walletRefund(o);
   const red = db.redemptions.find((r: Any) => r.order_id === o.id);
   if (red) db.points.push({ id: newId("points"), user_id: o.user_id, points: red.points, reason: "إرجاع نقاط طلب ملغي", order_id: o.id, created_at: now() });
   const u = byId("users", o.user_id);
@@ -626,6 +823,9 @@ on("POST", "/orders/:id/addons/:aid/:decision", ({ p }) => {
   const a = byId("addons", Number(p[1]));
   if (!a || a.order_id !== o.id) fail(404, "غير موجود");
   if (a.status !== "pending" || o.status === "cancelled" || o.payment_status !== "unpaid") fail(409, "ما يمديك تغير هالإضافة الحين");
+  if (p[2] === "accept" && o.company_id && userOf(who!.id).company_role !== "manager"
+    && o.total + a.price > byId("companies", o.company_id).approval_limit) fail(403, "الإضافة تتعدى حد الموافقة، مسؤول الشركة يوافق عليها");
+  if (p[2] === "accept" && ["wallet", "company"].includes(o.payment_method)) walletCharge(who!.id, a.price, o.id, "إضافة: " + a.title);
   a.status = p[2] === "accept" ? "accepted" : "rejected";
   if (a.status === "accepted") {
     if (a.kind === "labor") o.labor_price += a.price; else o.parts_price += a.price;

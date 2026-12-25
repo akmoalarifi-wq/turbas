@@ -12,14 +12,15 @@ from .. import push
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
-    CancelRequest, Car, Message, Offer, Order, OrderAddon, OrderPhoto, Partner, PointsEntry, Product, Redemption, Report, Review,
+    CancelRequest, Car, Company, Message, Offer, Order, OrderAddon, OrderPhoto, Partner, PointsEntry, Product, Redemption, Report, Review,
     ServiceDef, User, WarrantyReview, utcnow,
 )
 from ..invoices import invoice_out, issue_invoice
 from ..storage import MAX_BYTES, get_storage, sniff
 from ..security import Principal, current_principal, require_customer, require_partner
 from ..services import (
-    apply_no_show_rule, award_points_if_due, best_offer_for_car, car_summary, mask_contacts, order_rates,
+    apply_no_show_rule, award_points_if_due, best_offer_for_car, car_owner_ok, car_summary, company_spend,
+    partner_ratings, wallet_charge, wallet_refund, mask_contacts, order_rates,
     points_balance, redemption_points, reward_for,
 )
 
@@ -28,11 +29,17 @@ router = APIRouter(prefix="/orders", tags=["orders"])
 
 class OrderIn(BaseModel):
     offer_id: int | None = None
+    service_def_id: int | None = None  # with auto_pick: Terbas picks the best-rated workshop for this car
+    auto_pick: bool = False
+    area_id: int | None = None
+    tow: bool = False  # tow truck takes the car to the workshop and back
+    tow_address: str = Field(default="", max_length=300)
     product_id: int | None = None
     car_id: int
     quantity: int = Field(default=1, ge=1, le=20)
     delivery_option: Literal["pickup", "to_workshop", "to_customer"] = "pickup"
-    payment_method: Literal["cash", "apple_pay", "tamara", "tabby"] = "cash"
+    # mada, Apple Pay and STC Pay go through one payment provider once it's contracted
+    payment_method: Literal["cash", "mada", "apple_pay", "stc_pay", "tamara", "tabby", "wallet", "company"] = "cash"
     use_points: bool = False
     appointment_at: datetime | None = None
     delivery_address: str = Field(default="", max_length=300)
@@ -40,8 +47,14 @@ class OrderIn(BaseModel):
 
     @model_validator(mode="after")
     def _one_item(self):
-        if (self.offer_id is None) == (self.product_id is None):
+        if self.auto_pick and self.service_def_id and not self.offer_id and not self.product_id:
+            pass
+        elif (self.offer_id is None) == (self.product_id is None):
             raise ValueError("اختر خدمة أو منتج واحد")
+        if self.tow and self.product_id:
+            raise ValueError("السطحة للخدمات بس")
+        if self.tow and len(self.tow_address.strip()) < 5:
+            raise ValueError("اكتب وين السطحة تاخذ السيارة")
         if self.offer_id and self.delivery_option != "pickup":
             raise ValueError("التوصيل للمنتجات فقط")
         if self.product_id and self.use_points:
@@ -51,10 +64,41 @@ class OrderIn(BaseModel):
         return self
 
 
+def _same_company(db: Session, o: Order, user_id: int) -> bool:
+    if not o.company_id:
+        return False
+    u = db.get(User, user_id)
+    return bool(u and u.company_id == o.company_id)
+
+
+def _best_workshop(db: Session, service_def_id: int, car: Car, area_id: int | None) -> int:
+    """The highest-rated workshop that does this job for this car (cheaper wins a tie)."""
+    q = select(Offer.partner_id).join(Partner, Partner.id == Offer.partner_id).where(
+        Offer.service_def_id == service_def_id, Offer.active.is_(True), Partner.active.is_(True), Partner.kind == "workshop")
+    if area_id:
+        q = q.where(Partner.area_id == area_id)
+    pids = sorted(set(db.scalars(q)))
+    ratings = partner_ratings(db, pids)
+    best = None
+    for pid in pids:
+        off = best_offer_for_car(db, pid, service_def_id, car)
+        if not off:
+            continue
+        pt = db.get(Partner, pid)
+        score = ratings[pid]["app_rating"] if ratings[pid]["app_rating"] is not None else (pt.google_rating or 0)
+        key = (score, -off.price)
+        if best is None or key > best[0]:
+            best = (key, off.id)
+    if not best:
+        raise HTTPException(404, "ما لقينا ورشة تسوي هالخدمة لسيارتك")
+    return best[1]
+
+
 def _load(db: Session, order_id: int, p: Principal) -> Order:
     o = db.get(Order, order_id)
-    ok = o and ((p.role == "customer" and o.user_id == p.id) or
-                (p.role == "partner" and o.partner_id == p.id) or p.role == "admin")
+    ok = o and ((p.role == "customer" and (o.user_id == p.id or _same_company(db, o, p.id))) or
+                (p.role == "partner" and o.partner_id == p.id and o.approval not in ("pending", "rejected"))
+                or p.role == "admin")
     if not ok:
         raise HTTPException(404, "الطلب غير موجود")
     return o
@@ -75,6 +119,9 @@ def _view(db: Session, o: Order, role: str) -> dict:
                                                                        .order_by(OrderPhoto.id))}
     d["photos_required"] = _needs_photos(db, o)
     d["has_invoice"] = o.status == "delivered" and o.payment_status == "paid"
+    d.update(tow=o.tow, tow_fee=o.tow_fee, approval=o.approval, company=bool(o.company_id))
+    if o.tow and (role != "partner" or o.status in ("confirmed", "in_progress", "delivered")):
+        d["tow_address"] = o.tow_address
     d["addons"] = [{"id": a.id, "kind": a.kind, "title": a.title, "price": a.price, "reason": a.reason,
                     "status": a.status} for a in db.scalars(select(OrderAddon).where(OrderAddon.order_id == o.id)
                                                             .order_by(OrderAddon.id))]
@@ -134,8 +181,17 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         raise HTTPException(403, f"حسابك موقوف عن الطلبات لين {user.suspended_until:%Y-%m-%d} بسبب عدم الحضور أكثر من مرة. "
                                  "لو فيه خطأ كلم الدعم الفني من حسابك.")
     car = db.get(Car, body.car_id)
-    if not car or car.user_id != p.id:
+    if not car_owner_ok(db, car, p.id):
         raise HTTPException(422, "سجّل سيارتك أول")
+    company = db.get(Company, user.company_id) if user.company_id else None
+    if company and not company.active:
+        raise HTTPException(403, "حساب الشركة موقوف")
+    if company:
+        body.payment_method = "company"
+    elif body.payment_method == "company":
+        raise HTTPException(422, "الدفع بحساب الشركة لموظفي الشركات")
+    if body.auto_pick and not body.offer_id and not body.product_id:
+        body.offer_id = _best_workshop(db, body.service_def_id, car, body.area_id)
     open_count = db.scalar(select(func.count()).select_from(Order).where(
         Order.user_id == p.id, Order.status.in_(("pending_confirm", "confirmed", "in_progress"))))
     if open_count >= s.max_open_orders:
@@ -145,7 +201,9 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
               appointment_at=body.appointment_at, labor_price=0.0, parts_price=0.0, delivery_fee=0.0,
               points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid",
               delivery_address=mask_contacts(body.delivery_address.strip()) if body.delivery_option != "pickup" else "",
-              customer_note=mask_contacts(body.note.strip()))
+              customer_note=mask_contacts(body.note.strip()), company_id=company.id if company else None,
+              tow=body.tow, tow_fee=get_settings().tow_fee if body.tow else 0.0,
+              tow_address=mask_contacts(body.tow_address.strip()) if body.tow else "")
     redemption = None
     if body.offer_id:
         picked = db.get(Offer, body.offer_id)
@@ -183,16 +241,25 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         o.delivery_fee = {"pickup": 0, "to_workshop": s.delivery_fee_to_workshop,
                           "to_customer": s.delivery_fee_to_customer}[body.delivery_option]
     o.commission_rate, o.loyalty_rate = order_rates(db, partner.kind, pr if body.product_id else None)
-    o.total = round(o.labor_price + o.parts_price + o.delivery_fee - o.points_discount, 2)
+    o.total = round(o.labor_price + o.parts_price + o.delivery_fee + o.tow_fee - o.points_discount, 2)
+    if company and user.company_role != "manager":
+        # above the manager's limit or past this month's budget: the manager approves first
+        month = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        over_budget = company.monthly_budget and company_spend(db, company.id, month) + o.total > company.monthly_budget
+        if o.total > company.approval_limit or over_budget:
+            o.approval = "pending"
     db.add(o)
     db.flush()
+    if o.payment_method in ("wallet", "company"):
+        wallet_charge(db, p.id, o.total, o.id, o.title)
     if redemption:
         reward, payout, cost = redemption
         db.add(PointsEntry(user_id=p.id, points=-cost, kind="spend", reason="استبدال نقاط", order_id=o.id))
         db.add(Redemption(user_id=p.id, reward_id=reward.id, order_id=o.id, points=cost,
                           platform_payout=round(payout, 2)))
     db.commit()
-    _notify(bg, db, "partner", o.partner_id, "طلب جديد", f"#{o.id} · {o.title}", o.id)
+    if o.approval != "pending":
+        _notify(bg, db, "partner", o.partner_id, "طلب جديد", f"#{o.id} · {o.title}", o.id)
     return _view(db, o, "customer")
 
 
@@ -200,9 +267,10 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
 def list_orders(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     q = select(Order).order_by(Order.id.desc()).limit(100)
     if p.role == "customer":
-        q = q.where(Order.user_id == p.id)
+        u = db.get(User, p.id)
+        q = q.where(Order.company_id == u.company_id) if u.company_id else q.where(Order.user_id == p.id)
     elif p.role == "partner":
-        q = q.where(Order.partner_id == p.id)
+        q = q.where(Order.partner_id == p.id, Order.approval.not_in(("pending", "rejected")))
     return [_view(db, o, p.role) for o in db.scalars(q)]
 
 
@@ -210,7 +278,11 @@ def list_orders(p: Principal = Depends(current_principal), db: Session = Depends
 def conversations(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     """One row per order for the chats tab: who it's with and the last message, newest first."""
     q = select(Order).order_by(Order.id.desc()).limit(100)
-    q = q.where(Order.user_id == p.id) if p.role == "customer" else q.where(Order.partner_id == p.id)
+    if p.role == "customer":
+        u = db.get(User, p.id)
+        q = q.where(Order.company_id == u.company_id) if u.company_id else q.where(Order.user_id == p.id)
+    else:
+        q = q.where(Order.partner_id == p.id, Order.approval.not_in(("pending", "rejected")))
     rows = []
     for o in db.scalars(q):
         last = db.scalar(select(Message).where(Message.order_id == o.id).order_by(Message.id.desc()).limit(1))
@@ -258,6 +330,8 @@ def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "
             o.appointment_at = body.appointment_at
     if to == "delivered":
         o.delivered_at = utcnow()
+        if o.payment_method in ("wallet", "company"):
+            o.payment_status = "paid"  # already taken from the wallet / company account
         award_points_if_due(db, o)
     db.commit()
     _notify(bg, db, "customer", o.user_id, STATUS_AR[to], o.title, o.id)
@@ -317,10 +391,32 @@ def cancel(order_id: int, body: CancelIn, p: Principal = Depends(current_princip
     red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
     if red:
         db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
-    if o.payment_status == "paid":
+    if o.payment_method in ("wallet", "company"):
+        wallet_refund(db, o)
+    elif o.payment_status == "paid":
         o.payment_status = "refund_pending"
     db.commit()
     return _view(db, o, p.role)
+
+
+# ---------- fleet: the company manager approves big orders ----------
+@router.post("/{order_id}/approval/{decision}")
+def decide_approval(order_id: int, decision: Literal["approve", "reject"], bg: BackgroundTasks,
+                    p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    if db.get(User, p.id).company_role != "manager" or not _same_company(db, o, p.id):
+        raise HTTPException(403, "الموافقة لمسؤول الشركة")
+    if o.approval != "pending":
+        raise HTTPException(409, "الطلب ما ينتظر موافقة")
+    if decision == "approve":
+        o.approval = "approved"
+        db.commit()
+        _notify(bg, db, "partner", o.partner_id, "طلب جديد", f"#{o.id} · {o.title}", o.id)
+    else:
+        o.approval, o.status, o.cancelled_by, o.cancel_reason = "rejected", "cancelled", "customer", "رفضه مسؤول الشركة"
+        wallet_refund(db, o)
+        db.commit()
+    return _view(db, o, "customer")
 
 
 # ---------- after accepting: cancel requests and no-shows ----------
@@ -511,7 +607,7 @@ class AddonIn(BaseModel):
 
 
 def _recompute_total(o: Order) -> None:
-    o.total = round(o.labor_price + o.parts_price + o.delivery_fee - o.points_discount, 2)
+    o.total = round(o.labor_price + o.parts_price + o.delivery_fee + o.tow_fee - o.points_discount, 2)
 
 
 @router.post("/{order_id}/addons", status_code=201)
@@ -541,7 +637,13 @@ def decide_addon(order_id: int, addon_id: int, decision: Literal["accept", "reje
         raise HTTPException(404, "غير موجود")
     if a.status != "pending" or o.status == "cancelled" or o.payment_status != "unpaid":
         raise HTTPException(409, "ما يمديك تغير هالإضافة الحين")
+    if o.company_id and decision == "accept" and db.get(User, p.id).company_role != "manager":
+        co = db.get(Company, o.company_id)
+        if o.total + a.price > co.approval_limit:
+            raise HTTPException(403, "الإضافة تتعدى حد الموافقة، يوافق عليها مسؤول الشركة")
     a.status, a.decided_at = ("accepted" if decision == "accept" else "rejected"), utcnow()
+    if a.status == "accepted" and o.payment_method in ("wallet", "company"):
+        wallet_charge(db, p.id, a.price, o.id, "إضافة: " + a.title)
     if a.status == "accepted":
         if a.kind == "labor":
             o.labor_price = round(o.labor_price + a.price, 2)

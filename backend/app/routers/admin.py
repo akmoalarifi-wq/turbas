@@ -10,12 +10,11 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import (
-    Area, CancelRequest, Message, Order, Partner, PointsEntry, Product, Promotion, RateSetting, Redemption, Report, Reward,
-    ServiceDef,
-    User, WarrantyReview, utcnow,
+    Area, CancelRequest, Company, Message, Order, Partner, PointsEntry, Product, Promotion, RateSetting, Redemption, Report, Reward,
+    ServiceDef, TopupRequest, User, WalletEntry, WarrantyReview, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
-from ..services import RATE_KEYS, apply_no_show_rule, loyalty_fund, rates
+from ..services import RATE_KEYS, RATE_MAX, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, wallet_balance
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -65,6 +64,9 @@ def stats(db: Session = Depends(get_db)):
             func.sum(paid.c.total * paid.c.commission_rate), 0)))), 2),
         "points_payouts": round(float(db.scalar(select(func.coalesce(func.sum(Redemption.platform_payout), 0)))), 2),
         "loyalty_fund": loyalty_fund(db),
+        "wallets": {"bonus_paid_by_terbas": round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
+            WalletEntry.kind == "bonus")) or 0), 2),
+            "topups_waiting": db.scalar(select(func.count()).select_from(TopupRequest).where(TopupRequest.status == "pending"))},
         "cancel_requests_waiting": db.scalar(select(func.count()).select_from(CancelRequest).where(CancelRequest.status == "pending")),
     }
 
@@ -84,6 +86,8 @@ def set_rate(key: str, body: RateIn, db: Session = Depends(get_db)):
     """Applies to new orders only; each order keeps the rates it was made with."""
     if key not in RATE_KEYS:
         raise HTTPException(404, "غير موجود")
+    if body.percent > RATE_MAX.get(key, 40):
+        raise HTTPException(422, f"الحد الأعلى {RATE_MAX[key]}%")
     row = db.get(RateSetting, key)
     if row:
         row.value = body.percent / 100
@@ -91,6 +95,104 @@ def set_rate(key: str, body: RateIn, db: Session = Depends(get_db)):
         db.add(RateSetting(key=key, value=body.percent / 100))
     db.commit()
     return get_rates(db)
+
+
+# ---------- companies and wallets ----------
+class CompanyIn(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    manager_phone: str = Field(max_length=20)
+    manager_name: str = Field(default="", max_length=80)
+    billing: Literal["prepaid", "monthly"] = "prepaid"
+    credit_limit: float = Field(default=0, ge=0, le=10_000_000)
+    approval_limit: float = Field(default=500, ge=0, le=1_000_000)
+    cr_number: str = Field(default="", max_length=20, pattern=r"^\d*$")
+    vat_number: str = Field(default="", pattern=r"^(3\d{13}3)?$")
+
+
+@router.post("/companies", status_code=201)
+def add_company(body: CompanyIn, db: Session = Depends(get_db)):
+    try:
+        phone = normalize_phone(body.manager_phone)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    u = db.scalar(select(User).where(User.phone == phone))
+    if u and u.company_id:
+        raise HTTPException(409, "رقم المسؤول مربوط بشركة")
+    c = Company(name=body.name.strip(), billing=body.billing, credit_limit=body.credit_limit if body.billing == "monthly" else 0,
+                approval_limit=body.approval_limit, cr_number=body.cr_number, vat_number=body.vat_number)
+    db.add(c)
+    db.flush()
+    if not u:
+        u = User(phone=phone, name=body.manager_name.strip())
+        db.add(u)
+    u.company_id, u.company_role = c.id, "manager"
+    db.commit()
+    return {"id": c.id}
+
+
+@router.get("/companies")
+def companies(db: Session = Depends(get_db)):
+    out = []
+    month = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    for c in db.scalars(select(Company).order_by(Company.id.desc())):
+        out.append({"id": c.id, "name": c.name, "billing": c.billing, "credit_limit": c.credit_limit,
+                    "balance": wallet_balance(db, "company", c.id), "month_spend": company_spend(db, c.id, month),
+                    "members": db.scalar(select(func.count()).select_from(User).where(User.company_id == c.id)),
+                    "active": c.active})
+    return out
+
+
+class PaymentIn(BaseModel):
+    amount: float = Field(gt=0, le=10_000_000)
+    note: str = Field(default="", max_length=200)
+
+
+@router.post("/companies/{company_id}/payment")
+def company_payment(company_id: int, body: PaymentIn, db: Session = Depends(get_db)):
+    """A monthly-billing company paid its statement: brings the account back up."""
+    if not db.get(Company, company_id):
+        raise HTTPException(404, "غير موجود")
+    db.add(WalletEntry(owner_type="company", owner_id=company_id, amount=round(body.amount, 2), kind="payment",
+                       note=body.note or "سداد كشف شهري"))
+    db.commit()
+    return {"balance": wallet_balance(db, "company", company_id)}
+
+
+@router.get("/topups")
+def topups(db: Session = Depends(get_db)):
+    out = []
+    for t in db.scalars(select(TopupRequest).order_by(TopupRequest.id.desc()).limit(200)):
+        if t.owner_type == "company":
+            who = "شركة: " + db.get(Company, t.owner_id).name
+        else:
+            u = db.get(User, t.owner_id)
+            who = f"عميل: {u.name or 'بدون اسم'} ({u.phone or 'محذوف'})"
+        out.append({"id": t.id, "who": who, "amount": t.amount, "method": t.method, "reference": t.reference,
+                    "status": t.status, "at": t.created_at.isoformat()})
+    return out
+
+
+class TopupDecisionIn(BaseModel):
+    confirm: bool
+    amount: float | None = Field(default=None, gt=0, le=10_000_000)  # what actually arrived, if different
+
+
+@router.post("/topups/{topup_id}")
+def decide_topup(topup_id: int, body: TopupDecisionIn, db: Session = Depends(get_db)):
+    """Confirm once the transfer is in the bank: adds the amount, plus the bonus paid from Terbas's commission."""
+    t = db.get(TopupRequest, topup_id)
+    if not t or t.status != "pending":
+        raise HTTPException(404, "ما فيه طلب ينتظر")
+    t.status, t.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
+    if body.confirm:
+        amount = round(body.amount or t.amount, 2)
+        bonus = round(amount * topup_bonus_rate(db, t.owner_type, t.method), 2)
+        db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=amount, kind="topup", note="شحن رصيد"))
+        if bonus > 0:
+            db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=bonus, kind="bonus",
+                               note="زيادة الشحن من ترباس"))
+    db.commit()
+    return {"ok": True, "balance": wallet_balance(db, t.owner_type, t.owner_id)}
 
 
 @router.get("/cancel-requests")

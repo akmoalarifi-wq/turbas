@@ -93,6 +93,8 @@ export default function Account() {
       )}
       <View style={{ borderRadius: 12, overflow: "hidden", borderWidth: 1, borderColor: C.border, marginTop: 8 }}>
         <Row icon="🚗" label={`سياراتي (${cars.length})`} onPress={() => router.push("/cars")} />
+        <Row icon="🧾" label="صياناتي: كم كلّفت كل سيارة" onPress={() => router.push("/maintenance")} />
+        <Row icon="💳" label={`المحفظة (${sar(me?.wallet ?? 0)})`} onPress={() => router.push("/wallet")} />
         <Row icon="🛟" label="الدعم الفني" onPress={() => router.push("/support")} />
         <Row icon="📋" label="طلباتي" onPress={() => router.navigate("/orders")} />
         <Row icon="🔒" label="سياسة الخصوصية" onPress={openPrivacy} />

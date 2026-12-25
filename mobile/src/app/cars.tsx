@@ -6,7 +6,7 @@ import { useAuth } from "../lib/auth";
 import { Button, C, Card, ErrorText, Loading, T } from "../components/ui";
 import { confirmThen } from "./(tabs)/account";
 
-export type MyCar = { id: number; label: string; is_default: boolean; fuel: string; color: string };
+export type MyCar = { id: number; label: string; is_default: boolean; fuel: string; color: string; plate?: string; company?: boolean };
 
 /** سياراتي: all the customer's cars. The main car is the one prices are shown for. */
 export default function Cars() {
@@ -26,7 +26,7 @@ export default function Cars() {
           <View style={{ flexDirection: "row-reverse", justifyContent: "space-between", alignItems: "center" }}>
             <View style={{ flex: 1 }}>
               <T bold>🚗 {c.label}</T>
-              <T muted>{FUELS[c.fuel] ?? c.fuel}{c.color ? ` · ${c.color}` : ""}</T>
+              <T muted>{FUELS[c.fuel] ?? c.fuel}{c.color ? ` · ${c.color}` : ""}{c.plate ? ` · ${c.plate}` : ""}{c.company ? " · سيارة الشركة" : ""}</T>
             </View>
             {c.is_default
               ? <Text style={{ color: C.ok, fontWeight: "700" }}>✓ الأساسية</Text>

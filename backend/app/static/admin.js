@@ -71,6 +71,39 @@ const tabs = {
     view_append(table([f], [["from_partners", "من الورش والمحلات"], ["from_terbas_bonus", "من ترباس (مكافآت الفئات)"],
       ["payouts", "دُفع للورش عن النقاط"], ["balance", "الرصيد"]]));
     view_append(el("p", "كل نقطة يقابلها 0.05 ريال بالصندوق، والنقاط تنتهي بعد سنتين وتبقى قيمتها بالصندوق."));
+    view_append(el("h3", "المحافظ"));
+    view_append(table([s.wallets], [["bonus_paid_by_terbas", "زيادات الشحن (من عمولة ترباس)"], ["topups_waiting", "شحن ينتظر التأكيد"]]));
+  },
+  async companies() {
+    const rows = await api("/admin/companies");
+    const v = view();
+    v.append(el("p", "ترباس للشركات: المسؤول يدخل برقمه ويضيف موظفينه. الدفع مقدم (محفظة) أو آخر الشهر بحد ائتماني."));
+    v.append(form([["name", "اسم الشركة"], ["manager_phone", "جوال مسؤول الأسطول"], ["manager_name", "اسم المسؤول"],
+      ["billing", "الدفع", [["prepaid", "مقدم (شحن رصيد)"], ["monthly", "آخر الشهر"]]], ["credit_limit", "الحد الائتماني (للدفع آخر الشهر)", "number"],
+      ["approval_limit", "الطلبات فوق هالمبلغ تحتاج موافقة المسؤول", "number"], ["cr_number", "السجل التجاري (اختياري)"],
+      ["vat_number", "الرقم الضريبي (اختياري)"]], "أضف شركة", async (f) => {
+      await api("/admin/companies", { body: { ...f, credit_limit: num(f.credit_limit) ?? 0, approval_limit: num(f.approval_limit) ?? 500 } });
+      tabs.companies();
+    }));
+    v.append(table(rows, [["name", "الشركة"], [(r) => (r.billing === "monthly" ? "آخر الشهر" : "مقدم"), "الدفع"],
+      ["balance", "الرصيد"], ["month_spend", "صرف الشهر"], ["members", "الموظفين"]], async (r) => {
+      view_append(el("h3", "سجّل سداد من " + r.name));
+      view_append(form([["amount", "المبلغ", "number"], ["note", "ملاحظة"]], "سجّل السداد", async (d) => {
+        await api(`/admin/companies/${r.id}/payment`, { body: { amount: Number(d.amount), note: d.note } }); tabs.companies();
+      }));
+    }));
+  },
+  async topups() {
+    const rows = await api("/admin/topups");
+    view().append(el("p", "أكد الشحن بعد ما يوصل المبلغ للحساب. الزيادة تنضاف تلقائياً من عمولة ترباس، مو من صندوق الولاء. قبل الإطلاق: الأرصدة المدفوعة مقدماً قد تحتاج مراجعة من البنك المركزي (ساما)."));
+    view_append(table(rows, [["who", "من"], ["amount", "المبلغ"], [(r) => ({ transfer: "تحويل", sadad: "سداد", card: "بطاقة" }[r.method] || r.method), "الطريقة"],
+      [(r) => ({ pending: "ينتظر", confirmed: "مؤكد", rejected: "مرفوض" }[r.status]), "الحالة"], [(r) => r.at.slice(0, 16), "الوقت"]], (r) => {
+      if (r.status !== "pending") return;
+      view_append(form([["amount", `المبلغ اللي وصل فعلاً (${r.amount})`, "number"]], "أكد الشحن", async (d) => {
+        await api(`/admin/topups/${r.id}`, { body: { confirm: true, amount: num(d.amount) } }); tabs.topups();
+      }));
+      view_append(form([], "ارفض", async () => { await api(`/admin/topups/${r.id}`, { body: { confirm: false } }); tabs.topups(); }));
+    }));
   },
   async rates() {
     const rows = await api("/admin/rates");

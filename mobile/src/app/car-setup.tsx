@@ -19,6 +19,7 @@ export default function CarSetup() {
   const [cyl, setCyl] = useState<number | null>(null);
   const [fuel, setFuel] = useState("petrol");
   const [color, setColor] = useState("");
+  const [plate, setPlate] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -36,7 +37,7 @@ export default function CarSetup() {
     setBusy(true); setErr(null);
     try {
       await api("/me/cars", { body: { brand_id: brand, model_id: model, generation_id: gen?.id ?? null,
-        year: Number(year), cylinders: cyl, fuel, color, is_default: true } });
+        year: Number(year), cylinders: cyl, fuel, color, plate, is_default: true } });
       await refresh();
       if (router.canGoBack()) router.back(); else router.replace("/home");
     } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
@@ -75,6 +76,7 @@ export default function CarSetup() {
           </>
         )}
         <Input placeholder="اللون" value={color} onChangeText={setColor} maxLength={30} />
+        <Input placeholder="رقم اللوحة (اختياري، مفيد للشركات)" value={plate} onChangeText={setPlate} maxLength={20} />
         <ErrorText msg={err} />
         <Button title="حفظ" onPress={save} busy={busy} disabled={!brand || !model || !yearOk || cyl === null} />
       </ScrollView>

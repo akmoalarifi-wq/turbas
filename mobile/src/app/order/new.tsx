@@ -3,9 +3,13 @@ import { useEffect, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { api, sar } from "../../lib/api";
 import { Button, Card, Chip, ErrorText, Input, Screen, T, Title } from "../../components/ui";
+import { useAuth } from "../../lib/auth";
 
 const DELIVERY = [["pickup", "استلام من المحل", 0], ["to_workshop", "توصيل للورشة", 25], ["to_customer", "توصيل لموقعي", 35]] as const;
-const PAY = [["cash", "كاش", true], ["apple_pay", "Apple Pay", false], ["tamara", "تمارا", false], ["tabby", "تابي", false]] as const;
+// card payments go through one payment provider once it's contracted; until then they show as coming soon
+const PAY = [["cash", "كاش", true], ["wallet", "المحفظة", true], ["mada", "مدى", false], ["apple_pay", "Apple Pay", false],
+  ["stc_pay", "STC Pay", false], ["tamara", "تمارا", false], ["tabby", "تابي", false]] as const;
+const TOW_FEE = 150;
 
 type Reward = { reward_id: number; service_def_id: number; service_name: string; points_cost: number; points_per_sar: number; balance: number };
 
@@ -23,6 +27,10 @@ export default function NewOrder() {
   const [pay, setPay] = useState("cash");
   const [address, setAddress] = useState("");
   const [note, setNote] = useState("");
+  const [tow, setTow] = useState(false);
+  const [towAddress, setTowAddress] = useState("");
+  const { me } = useAuth();
+  const company = me?.company;
   const [reward, setReward] = useState<Reward | null>(null);
   const [usePoints, setUsePoints] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -46,7 +54,7 @@ export default function NewOrder() {
   }, [carId]);
 
   const fee = isProduct ? (DELIVERY.find((d) => d[0] === delivery)?.[2] ?? 0) : 0;
-  const total = usePoints ? 0 : price * qty + fee;
+  const total = (usePoints ? 0 : price * qty) + fee + (tow ? TOW_FEE : 0);
 
   const submit = async () => {
     setBusy(true); setErr(null);
@@ -54,7 +62,8 @@ export default function NewOrder() {
       const o = await api<{ id: number }>("/orders", { body: {
         offer_id: offerId, product_id: isProduct ? Number(p.product_id) : undefined,
         car_id: carId, quantity: qty, delivery_option: isProduct ? delivery : "pickup", payment_method: pay,
-        use_points: usePoints, delivery_address: isProduct && delivery !== "pickup" ? address : "", note } });
+        use_points: usePoints, delivery_address: isProduct && delivery !== "pickup" ? address : "", note,
+        tow, tow_address: tow ? towAddress : "", ...(company ? { payment_method: "company" } : {}) } });
       router.replace({ pathname: "/order/[id]", params: { id: o.id } });
     } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
   };
@@ -112,14 +121,31 @@ export default function NewOrder() {
           </Card>
           );
         })()}
+        {!isProduct && (
+          <Card>
+            <Chip label={tow ? "✓ سطحة توصّل السيارة وترجعها" : "🚚 أبي سطحة توصّل السيارة وترجعها"} on={tow} onPress={() => setTow(!tow)} />
+            {tow && <>
+              <T muted>السطحة تقريباً {sar(TOW_FEE)} للذهاب والرجعة داخل الرياض.</T>
+              <Input placeholder="وين السيارة؟ (الحي والشارع)" value={towAddress} onChangeText={setTowAddress} maxLength={300} multiline />
+            </>}
+          </Card>
+        )}
         <T bold>طريقة الدفع</T>
-        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-          {PAY.map(([k, label, ready]) => <Chip key={k} label={ready ? label : `${label} (قريباً)`} on={pay === k} onPress={() => ready && setPay(k)} />)}
-        </View>
+        {company ? (
+          <Card>
+            <T>يُدفع من حساب {company.name}</T>
+            <T muted>لو المبلغ فوق حد الموافقة أو يتعدى ميزانية الشهر، يروح الطلب لمسؤول الشركة يوافق عليه أول.</T>
+          </Card>
+        ) : (
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+            {PAY.map(([k, label, ready]) => <Chip key={k} label={k === "wallet" ? `${label} (${sar(me?.wallet ?? 0)})` : ready ? label : `${label} (قريباً)`}
+              on={pay === k} onPress={() => ready && setPay(k)} />)}
+          </View>
+        )}
         <Card><T bold>الإجمالي: {sar(total)}</T><T muted>اسم الورشة ورقمها ما يظهرون، والتواصل يكون بالمحادثة داخل التطبيق</T></Card>
         <ErrorText msg={err} />
         <Button title="أرسل الطلب" onPress={submit} busy={busy}
-          disabled={!carId || !fits || (isProduct && delivery !== "pickup" && address.trim().length < 5) || (p.diagnosis === "1" && note.trim().length < 3)} />
+          disabled={!carId || !fits || (tow && towAddress.trim().length < 5) || (isProduct && delivery !== "pickup" && address.trim().length < 5) || (p.diagnosis === "1" && note.trim().length < 3)} />
       </ScrollView>
     </Screen>
   );

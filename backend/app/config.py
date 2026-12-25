@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     loyalty_shop: float = 0.02  # shops' share into the loyalty fund
     point_value_sar: float = 0.05  # each point is backed by this much in the loyalty fund (1 point per SAR at workshops)
     points_expire_days: int = 730  # points expire two years after they're earned
+    # extra credit on a wallet top-up, paid from Terbas's commission (never the loyalty fund); admin may set 0-3%
+    wallet_bonus: float = 0.02  # individuals
+    wallet_bonus_company: float = 0.02  # companies, other methods
+    wallet_bonus_company_transfer: float = 0.03  # companies paying by bank transfer or SADAD (cheapest to receive)
+    tow_fee: float = 150  # tow truck to the workshop and back, Riyadh, estimate
     redemption_platform_share: float = 0.5  # the loyalty fund pays the workshop 50% of a redeemed service's labor
     loyalty_rate_workshop: float = 0.05  # workshops' share into the shared loyalty fund
     no_show_limit: int = 3  # no-shows within no_show_window_days suspend ordering

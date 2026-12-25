@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { FlatList, View } from "react-native";
 import { api, sar } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
-import { Card, Chip, ErrorText, Loading, Screen, T } from "../../components/ui";
+import { Button, Card, Chip, ErrorText, Loading, Screen, T } from "../../components/ui";
 import { ProviderLine, type Provider } from "../../components/provider";
 
 type Offer = { id: number; service_def_id: number; service_name: string; price: number; price_from: boolean; for_car: boolean; duration_days: number; warranty_days: number;
@@ -38,6 +38,15 @@ export default function ServiceOffers() {
       {!mine && <T muted>"من" يعني السعر يختلف حسب السيارة. فعّل "أسعار سيارتي" عشان تشوف السعر بالضبط.</T>}
       {diagnosis === "1" && <Card><T>اختر ورشة للفحص، وبالخطوة الجاية اكتب وش تحس فيه بالسيارة. بعد الفحص الورشة تعطيك العطل وسعر الإصلاح، وتقدر توافق أو ترفض.</T></Card>}
       <ErrorText msg={err} />
+      {!!offers && offers.length > 1 && (
+        <Button title="⭐ اختر لي أفضل ورشة" onPress={() => {
+          // highest rated (Terbas reviews, then Google), cheaper wins a tie
+          const score = (o: Offer) => o.provider.app_rating ?? o.provider.google_rating ?? 0;
+          const best = [...offers].sort((a, b) => score(b) - score(a) || a.price - b.price)[0];
+          router.push({ pathname: "/order/new", params: { offer_id: best.id, title: best.service_name, price: best.price,
+            diagnosis: diagnosis ?? "", service_def_id: best.service_def_id, code: best.provider.code } });
+        }} />
+      )}
       {!offers ? <Loading /> : (
         <FlatList data={offers} keyExtractor={(o) => String(o.id)}
           ListEmptyComponent={<T muted>ما فيه أسعار لهالخدمة بهالمنطقة للحين</T>}

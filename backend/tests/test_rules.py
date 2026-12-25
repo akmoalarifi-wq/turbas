@@ -56,7 +56,9 @@ def test_admin_changes_rates_for_new_orders(client):
     admin = login(client, "0555555555", role="admin")
     rows = {r["key"]: r["percent"] for r in client.get("/api/v1/admin/rates", headers=admin).json()}
     assert rows == {"commission_workshop": 15, "loyalty_workshop": 5, "commission_parts_commercial": 10,
-                    "commission_genuine": 6, "loyalty_shop": 2}
+                    "commission_genuine": 6, "loyalty_shop": 2, "wallet_bonus": 2,
+                    "wallet_bonus_company": 2, "wallet_bonus_company_transfer": 3}
+    assert client.put("/api/v1/admin/rates/wallet_bonus", headers=admin, json={"percent": 4}).status_code == 422
     cust = login(client, "0551237009")
     car = _car(client, cust)
     old = client.post("/api/v1/orders", headers=cust, json={"offer_id": _ws_offer(client)["id"], "car_id": car}).json()

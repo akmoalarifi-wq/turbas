@@ -5,7 +5,8 @@ import { registerForPush } from "./push";
 export type Me = {
   id: number; name: string; phone: string; points: number; tier: string; tier_name: string;
   annual_spend: number; has_car: boolean; next_at: number | null; bonus: number;
-  suspended_until?: string | null; no_shows?: number;
+  suspended_until?: string | null; no_shows?: number; wallet?: number;
+  company?: { id: number; name: string; role: "manager" | "member"; billing: string } | null;
 };
 export type PartnerMe = { id: number; code: string; name: string; kind: string; area_id: number;
   google_rating: number | null; app_rating: number | null; reviews: number };

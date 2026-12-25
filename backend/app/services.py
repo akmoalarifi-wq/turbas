@@ -84,7 +84,11 @@ RATE_KEYS = {
     "commission_parts_commercial": "عمولة ترباس على القطع التجارية",
     "commission_genuine": "عمولة ترباس على القطع الأصلية والكفرات والبطاريات والزيوت",
     "loyalty_shop": "نقاط الولاء من المحلات",
+    "wallet_bonus": "زيادة شحن المحفظة للأفراد (من عمولة ترباس)",
+    "wallet_bonus_company": "زيادة شحن محفظة الشركات",
+    "wallet_bonus_company_transfer": "زيادة شحن الشركات بالتحويل البنكي أو سداد",
 }
+RATE_MAX = {"wallet_bonus": 3, "wallet_bonus_company": 3, "wallet_bonus_company_transfer": 3}
 
 
 def rates(db: Session) -> dict[str, float]:
@@ -92,7 +96,8 @@ def rates(db: Session) -> dict[str, float]:
     s = get_settings()
     out = {"commission_workshop": s.commission_workshop, "loyalty_workshop": s.loyalty_rate_workshop,
            "commission_parts_commercial": s.commission_parts_commercial, "commission_genuine": s.commission_genuine,
-           "loyalty_shop": s.loyalty_shop}
+           "loyalty_shop": s.loyalty_shop, "wallet_bonus": s.wallet_bonus, "wallet_bonus_company": s.wallet_bonus_company,
+           "wallet_bonus_company_transfer": s.wallet_bonus_company_transfer}
     for r in db.scalars(select(RateSetting)):
         if r.key in out:
             out[r.key] = r.value
@@ -128,7 +133,7 @@ def award_points_if_due(db: Session, order: Order) -> int:
     if order.points_awarded or order.status != "delivered" or order.payment_status != "paid":
         return 0
     order.points_awarded = True
-    if order.loyalty_rate <= 0:
+    if order.loyalty_rate <= 0 or order.company_id:  # fleets get the top-up bonus instead; staff don't collect points
         return 0
     base = math.floor(order.total * order.loyalty_rate / point_value() + 1e-9)
     if base <= 0:
@@ -293,3 +298,103 @@ def apply_no_show_rule(db: Session, user: User) -> None:
     s = get_settings()
     if no_shows(db, user.id) >= s.no_show_limit:
         user.suspended_until = utcnow() + timedelta(days=s.no_show_suspend_days)
+
+
+# ---------- wallet ----------
+def wallet_balance(db: Session, owner_type: str, owner_id: int) -> float:
+    from .models import WalletEntry
+    return round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
+        WalletEntry.owner_type == owner_type, WalletEntry.owner_id == owner_id)) or 0), 2)
+
+
+# ---------- maintenance history: what each car cost, by system ----------
+def maintenance_summary(db: Session, cars: list[Car]) -> dict:
+    """Totals per car and per system (engine, brakes, tires...) from delivered orders, plus a timeline."""
+    from .models import Category, Offer, ServiceDef
+    kind_names = {"parts": "قطع غيار", "tires": "كفرات", "batteries": "بطاريات", "oils": "زيوت"}
+    car_ids = [c.id for c in cars]
+    orders = db.scalars(select(Order).where(Order.car_id.in_(car_ids), Order.status == "delivered")
+                        .order_by(Order.delivered_at.desc())).all() if car_ids else []
+    per_car = {c.id: {"car_id": c.id, "label": car_summary(db, c), "plate": c.plate, "total": 0.0, "count": 0,
+                      "last_at": None} for c in cars}
+    per_system: dict[str, float] = {}
+    timeline = []
+    for o in orders:
+        system = "أخرى"
+        if o.offer_id:
+            off = db.get(Offer, o.offer_id)
+            sd = off and db.get(ServiceDef, off.service_def_id)
+            cat = sd and db.get(Category, sd.category_id)
+            root = cat and (db.get(Category, cat.parent_id) if cat.parent_id else cat)
+            system = root.name if root else system
+        elif o.product_id:
+            from .models import Product
+            pr = db.get(Product, o.product_id)
+            system = kind_names.get(pr.kind, system) if pr else system
+        cost = round(o.total + o.points_discount, 2)  # what the job was worth, even if points covered labor
+        r = per_car[o.car_id]
+        r["total"] = round(r["total"] + cost, 2)
+        r["count"] += 1
+        r["last_at"] = r["last_at"] or (o.delivered_at and o.delivered_at.isoformat())
+        per_system[system] = round(per_system.get(system, 0) + cost, 2)
+        timeline.append({"order_id": o.id, "car_id": o.car_id, "title": o.title, "system": system, "paid": o.total,
+                         "cost": cost, "at": o.delivered_at and o.delivered_at.isoformat()})
+    return {"cars": sorted(per_car.values(), key=lambda r: -r["total"]),
+            "systems": sorted([{"name": k, "total": v} for k, v in per_system.items()], key=lambda r: -r["total"]),
+            "total": round(sum(r["total"] for r in per_car.values()), 2), "timeline": timeline[:100]}
+
+
+def car_owner_ok(db: Session, car: Car | None, user_id: int) -> bool:
+    """A person's own cars, or for a fleet member, the company's cars."""
+    if not car:
+        return False
+    if car.company_id:
+        u = db.get(User, user_id)
+        return bool(u and u.company_id == car.company_id)
+    return car.user_id == user_id
+
+
+def wallet_owner(db: Session, user_id: int) -> tuple[str, int]:
+    u = db.get(User, user_id)
+    return ("company", u.company_id) if u and u.company_id else ("user", user_id)
+
+
+def wallet_charge(db: Session, user_id: int, amount: float, order_id: int, note: str) -> None:
+    """Take an order's cost from the wallet. Prepaid can't go below zero; a monthly company account can,
+    down to its credit limit, and settles at month end."""
+    from fastapi import HTTPException
+    from .models import Company, WalletEntry
+    if amount <= 0:
+        return
+    otype, oid = wallet_owner(db, user_id)
+    floor = 0.0
+    if otype == "company":
+        c = db.get(Company, oid)
+        if c.billing == "monthly":
+            floor = -c.credit_limit
+    if wallet_balance(db, otype, oid) - amount < floor - 1e-9:
+        raise HTTPException(402, "الرصيد ما يكفي. اشحن المحفظة أو اختر طريقة دفع ثانية")
+    db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-round(amount, 2), kind="spend", order_id=order_id, note=note))
+
+
+def wallet_refund(db: Session, order: Order) -> None:
+    from .models import WalletEntry
+    spent = db.scalars(select(WalletEntry).where(WalletEntry.order_id == order.id)).all()
+    net = -sum(e.amount for e in spent)
+    if net > 0:
+        e = spent[0]
+        db.add(WalletEntry(owner_type=e.owner_type, owner_id=e.owner_id, amount=round(net, 2), kind="refund",
+                           order_id=order.id, note="إرجاع طلب ملغي"))
+
+
+def company_spend(db: Session, company_id: int, since) -> float:
+    return round(float(db.scalar(select(func.coalesce(func.sum(Order.total), 0)).where(
+        Order.company_id == company_id, Order.status != "cancelled", Order.approval != "rejected",
+        Order.created_at >= since)) or 0), 2)
+
+
+def topup_bonus_rate(db: Session, owner_type: str, method: str) -> float:
+    r = rates(db)
+    if owner_type == "company":
+        return r["wallet_bonus_company_transfer"] if method in ("transfer", "sadad") else r["wallet_bonus_company"]
+    return r["wallet_bonus"]

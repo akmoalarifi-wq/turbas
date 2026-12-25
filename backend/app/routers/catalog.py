@@ -12,7 +12,7 @@ from ..models import (
     VehicleModel, utcnow,
 )
 from ..security import Principal, current_principal
-from ..services import area_names, brand_group, offer_fit, partner_ratings, public_partner
+from ..services import area_names, brand_group, car_owner_ok, offer_fit, partner_ratings, public_partner
 from ..storage import get_storage
 
 router = APIRouter(tags=["catalog"])
@@ -142,7 +142,7 @@ def offers_for_my_car(car_id: int, area_id: int | None = None, service_def_id: i
                       db: Session = Depends(get_db)):
     """"اعرض لي المناسب لسيارتي": each workshop's price for the customer's saved car."""
     car = db.get(Car, car_id)
-    if not car or p.role != "customer" or car.user_id != p.id:
+    if p.role != "customer" or not car_owner_ok(db, car, p.id):
         raise HTTPException(404, "السيارة غير موجودة")
     return offers(area_id=area_id, service_def_id=service_def_id, category_id=None, brand_id=car.brand_id,
                   model_id=car.model_id, cylinders=car.cylinders, fuel=car.fuel, sort=sort, limit=50, db=db)
