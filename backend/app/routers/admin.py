@@ -11,10 +11,10 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..models import (
     Area, CancelRequest, Company, Message, Order, Partner, PointsEntry, Product, Promotion, RateSetting, Redemption, Report, Reward,
-    ServiceDef, TopupRequest, User, WalletEntry, WarrantyReview, utcnow,
+    ServiceDef, TopupRequest, User, WalletEntry, WarrantyReview, WithdrawRequest, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
-from ..services import RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, wallet_balance
+from ..services import RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, wallet_balance, wallet_parts
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -66,6 +66,9 @@ def stats(db: Session = Depends(get_db)):
         "loyalty_fund": loyalty_fund(db),
         "wallets": {"bonus_paid_by_terbas": round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
             WalletEntry.kind == "bonus")) or 0), 2),
+            "bonus_forfeited": -round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
+                WalletEntry.kind == "forfeit")) or 0), 2),
+            "withdrawals_waiting": db.scalar(select(func.count()).select_from(WithdrawRequest).where(WithdrawRequest.status == "pending")),
             "topups_waiting": db.scalar(select(func.count()).select_from(TopupRequest).where(TopupRequest.status == "pending"))},
         "cancel_requests_waiting": db.scalar(select(func.count()).select_from(CancelRequest).where(CancelRequest.status == "pending")),
     }
@@ -191,13 +194,53 @@ def decide_topup(topup_id: int, body: TopupDecisionIn, db: Session = Depends(get
     t.status, t.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
     if body.confirm:
         amount = round(body.amount or t.amount, 2)
-        bonus = round(amount * topup_bonus_rate(db, t.method, amount), 2)
+        bonus = round(amount * topup_bonus_rate(db, t.owner_type, t.method, amount), 2)
         db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=amount, kind="topup", note="شحن رصيد"))
         if bonus > 0:
-            db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=bonus, kind="bonus",
-                               note="زيادة الشحن من ترباس"))
+            db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=bonus, kind="bonus", bucket="gift",
+                               note="هدية الشحن من ترباس"))
     db.commit()
     return {"ok": True, "balance": wallet_balance(db, t.owner_type, t.owner_id)}
+
+
+def _owner_name(db: Session, owner_type: str, owner_id: int) -> str:
+    if owner_type == "company":
+        return "شركة: " + db.get(Company, owner_id).name
+    u = db.get(User, owner_id)
+    return f"عميل: {u.name or 'بدون اسم'} ({u.phone or 'محذوف'})"
+
+
+@router.get("/withdrawals")
+def withdrawals(db: Session = Depends(get_db)):
+    out = []
+    for w in db.scalars(select(WithdrawRequest).order_by(WithdrawRequest.id.desc()).limit(200)):
+        cash, gift = wallet_parts(db, w.owner_type, w.owner_id)
+        out.append({"id": w.id, "who": _owner_name(db, w.owner_type, w.owner_id), "amount": w.amount, "status": w.status,
+                    "cash_now": cash, "gift_now": gift, "at": w.created_at.isoformat()})
+    return out
+
+
+class WithdrawDecisionIn(BaseModel):
+    confirm: bool
+
+
+@router.post("/withdrawals/{wid}")
+def decide_withdrawal(wid: int, body: WithdrawDecisionIn, db: Session = Depends(get_db)):
+    """Confirm after sending the money back to the account it came from. The gift balance disappears."""
+    w = db.get(WithdrawRequest, wid)
+    if not w or w.status != "pending":
+        raise HTTPException(404, "ما فيه طلب ينتظر")
+    if body.confirm:
+        cash, gift = wallet_parts(db, w.owner_type, w.owner_id)
+        if w.amount > cash + 1e-9:
+            raise HTTPException(409, f"الكاش الحين {cash} ريال بس، أقل من المطلوب")
+        db.add(WalletEntry(owner_type=w.owner_type, owner_id=w.owner_id, amount=-w.amount, kind="withdraw", note="سحب"))
+        if gift > 0:
+            db.add(WalletEntry(owner_type=w.owner_type, owner_id=w.owner_id, amount=-gift, kind="forfeit", bucket="gift",
+                               note="الهدية تنتهي مع السحب"))
+    w.status, w.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
+    db.commit()
+    return {"ok": True, "balance": wallet_balance(db, w.owner_type, w.owner_id)}
 
 
 @router.get("/cancel-requests")

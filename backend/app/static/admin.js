@@ -72,7 +72,7 @@ const tabs = {
       ["payouts", "دُفع للورش عن النقاط"], ["balance", "الرصيد"]]));
     view_append(el("p", "كل نقطة يقابلها 0.05 ريال بالصندوق، والنقاط تنتهي بعد سنتين وتبقى قيمتها بالصندوق."));
     view_append(el("h3", "المحافظ"));
-    view_append(table([s.wallets], [["bonus_paid_by_terbas", "زيادات الشحن (من عمولة ترباس)"], ["topups_waiting", "شحن ينتظر التأكيد"]]));
+    view_append(table([s.wallets], [["bonus_paid_by_terbas", "هدايا الشحن (من عمولة ترباس)"], ["bonus_forfeited", "هدايا انتهت بالسحب"], ["topups_waiting", "شحن ينتظر"], ["withdrawals_waiting", "سحب ينتظر"]]));
   },
   async companies() {
     const rows = await api("/admin/companies");
@@ -103,6 +103,16 @@ const tabs = {
         await api(`/admin/topups/${r.id}`, { body: { confirm: true, amount: num(d.amount) } }); tabs.topups();
       }));
       view_append(form([], "ارفض", async () => { await api(`/admin/topups/${r.id}`, { body: { confirm: false } }); tabs.topups(); }));
+    }));
+  },
+  async withdrawals() {
+    const rows = await api("/admin/withdrawals");
+    view().append(el("p", "رجّع المبلغ لنفس الحساب اللي حوّل منه، وبعدها أكد. الهدية تنتهي تلقائياً مع السحب."));
+    view_append(table(rows, [["who", "من"], ["amount", "المبلغ"], ["cash_now", "الكاش الحين"], ["gift_now", "الهدية (تنتهي)"],
+      [(r) => ({ pending: "ينتظر", confirmed: "تم", rejected: "مرفوض" }[r.status]), "الحالة"]], (r) => {
+      if (r.status !== "pending") return;
+      view_append(form([], "أكد السحب", async () => { await api(`/admin/withdrawals/${r.id}`, { body: { confirm: true } }); tabs.withdrawals(); }));
+      view_append(form([], "ارفض", async () => { await api(`/admin/withdrawals/${r.id}`, { body: { confirm: false } }); tabs.withdrawals(); }));
     }));
   },
   async rates() {

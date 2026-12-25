@@ -84,11 +84,12 @@ RATE_KEYS = {
     "commission_parts_commercial": "عمولة ترباس على القطع التجارية",
     "commission_genuine": "عمولة ترباس على القطع الأصلية والكفرات والبطاريات والزيوت",
     "loyalty_shop": "نقاط الولاء من المحلات",
-    "wallet_bonus": "زيادة شحن المحفظة (من عمولة ترباس)",
-    "wallet_bonus_transfer": "زيادة الشحن بالتحويل البنكي أو سداد",
-    "topup_bonus_min": "أقل مبلغ لزيادة التحويل وسداد",
+    "wallet_bonus": "هدية شحن الأفراد (أقل من الحد أو طرق ثانية)",
+    "wallet_bonus_company": "هدية شحن الشركات (أقل من الحد أو طرق ثانية)",
+    "wallet_bonus_transfer": "هدية الشحن بالتحويل البنكي أو سداد من الحد وفوق",
+    "topup_bonus_min": "الحد: أقل مبلغ لهدية التحويل وسداد",
 }
-RATE_MAX = {"wallet_bonus": 3, "wallet_bonus_transfer": 3}
+RATE_MAX = {"wallet_bonus": 3, "wallet_bonus_company": 3, "wallet_bonus_transfer": 3}
 SAR_KEYS = {"topup_bonus_min"}  # stored in riyals, not as a rate
 
 
@@ -97,7 +98,8 @@ def rates(db: Session) -> dict[str, float]:
     s = get_settings()
     out = {"commission_workshop": s.commission_workshop, "loyalty_workshop": s.loyalty_rate_workshop,
            "commission_parts_commercial": s.commission_parts_commercial, "commission_genuine": s.commission_genuine,
-           "loyalty_shop": s.loyalty_shop, "wallet_bonus": s.wallet_bonus, "wallet_bonus_transfer": s.wallet_bonus_transfer,
+           "loyalty_shop": s.loyalty_shop, "wallet_bonus": s.wallet_bonus, "wallet_bonus_company": s.wallet_bonus_company,
+           "wallet_bonus_transfer": s.wallet_bonus_transfer,
            "topup_bonus_min": s.topup_bonus_min}
     for r in db.scalars(select(RateSetting)):
         if r.key in out:
@@ -302,6 +304,14 @@ def apply_no_show_rule(db: Session, user: User) -> None:
 
 
 # ---------- wallet ----------
+def wallet_parts(db: Session, owner_type: str, owner_id: int) -> tuple[float, float]:
+    """(cash, gift). Cash can be withdrawn; the gift is Terbas's top-up bonus, for orders only."""
+    from .models import WalletEntry
+    rows = dict(db.execute(select(WalletEntry.bucket, func.coalesce(func.sum(WalletEntry.amount), 0)).where(
+        WalletEntry.owner_type == owner_type, WalletEntry.owner_id == owner_id).group_by(WalletEntry.bucket)).all())
+    return round(float(rows.get("cash", 0)), 2), round(float(rows.get("gift", 0)), 2)
+
+
 def wallet_balance(db: Session, owner_type: str, owner_id: int) -> float:
     from .models import WalletEntry
     return round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
@@ -373,19 +383,28 @@ def wallet_charge(db: Session, user_id: int, amount: float, order_id: int, note:
         c = db.get(Company, oid)
         if c.billing == "monthly":
             floor = -c.credit_limit
-    if wallet_balance(db, otype, oid) - amount < floor - 1e-9:
+    cash, gift = wallet_parts(db, otype, oid)
+    if cash + gift - amount < floor - 1e-9:
         raise HTTPException(402, "الرصيد ما يكفي. اشحن المحفظة أو اختر طريقة دفع ثانية")
-    db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-round(amount, 2), kind="spend", order_id=order_id, note=note))
+    # cash first, the gift last; a monthly account's credit only after both
+    from_cash = min(amount, max(cash, 0))
+    from_gift = min(amount - from_cash, max(gift, 0))
+    from_cash = amount - from_gift
+    for bucket, part in (("cash", from_cash), ("gift", from_gift)):
+        if part > 0:
+            db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-round(part, 2), kind="spend", bucket=bucket,
+                               order_id=order_id, note=note))
 
 
 def wallet_refund(db: Session, order: Order) -> None:
     from .models import WalletEntry
     spent = db.scalars(select(WalletEntry).where(WalletEntry.order_id == order.id)).all()
-    net = -sum(e.amount for e in spent)
-    if net > 0:
-        e = spent[0]
-        db.add(WalletEntry(owner_type=e.owner_type, owner_id=e.owner_id, amount=round(net, 2), kind="refund",
-                           order_id=order.id, note="إرجاع طلب ملغي"))
+    for bucket in ("cash", "gift"):  # each part goes back where it came from
+        mine = [e for e in spent if e.bucket == bucket]
+        net = -sum(e.amount for e in mine)
+        if net > 0:
+            db.add(WalletEntry(owner_type=mine[0].owner_type, owner_id=mine[0].owner_id, amount=round(net, 2),
+                               kind="refund", bucket=bucket, order_id=order.id, note="إرجاع طلب ملغي"))
 
 
 def company_spend(db: Session, company_id: int, since) -> float:
@@ -394,9 +413,9 @@ def company_spend(db: Session, company_id: int, since) -> float:
         Order.created_at >= since)) or 0), 2)
 
 
-def topup_bonus_rate(db: Session, method: str, amount: float) -> float:
-    """Same for companies and people: 3% by bank transfer or SADAD from the minimum (500) up, otherwise 2%."""
+def topup_bonus_rate(db: Session, owner_type: str, method: str, amount: float) -> float:
+    """3% by bank transfer or SADAD from the minimum (500) up; otherwise 2% for companies and 1% for people."""
     r = rates(db)
     if method in ("transfer", "sadad") and amount >= r["topup_bonus_min"]:
         return r["wallet_bonus_transfer"]
-    return r["wallet_bonus"]
+    return r["wallet_bonus_company"] if owner_type == "company" else r["wallet_bonus"]

@@ -89,8 +89,8 @@ def test_individual_wallet_and_maintenance(client):
     admin = login(client, "0555555555", role="admin")
     cust = login(client, "0551235001")
     car = _car(client, cust)
-    # under 500 a transfer gets the usual 2%; from 500 up it gets 3%
-    assert client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 300}).json()["bonus"] == 6
+    # under 500 a person gets 1%; from 500 up by transfer or SADAD, 3%
+    assert client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 300}).json()["bonus"] == 3
     t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
     client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": False})
     assert client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 500}).json()["bonus"] == 15
@@ -98,14 +98,45 @@ def test_individual_wallet_and_maintenance(client):
     client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True})
     w = client.get("/api/v1/me/wallet", headers=cust).json()
     assert w["balance"] == 515 and {e["kind"] for e in w["entries"]} == {"topup", "bonus"}
+    assert (w["cash"], w["gift"]) == (500, 15)
     off = _ws_offer(client)
     o = client.post("/api/v1/orders", headers=cust, json={"offer_id": off["id"], "car_id": car, "payment_method": "wallet"}).json()
     ws = login(client, "0500000001", role="partner")
     client.post(f"/api/v1/orders/{o['id']}/confirm", headers=ws)
     add_part_photos(client, ws, o["id"])
     client.post(f"/api/v1/orders/{o['id']}/deliver", headers=ws)
+    w = client.get("/api/v1/me/wallet", headers=cust).json()
+    assert w["gift"] == 15 and w["cash"] == 500 - o["total"]  # cash is spent first, the gift last
     m = client.get("/api/v1/me/maintenance", headers=cust).json()
     assert m["cars"][0]["total"] == o["total"] and m["timeline"][0]["order_id"] == o["id"]
     assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == int(o["total"])  # individuals earn points
     assert client.post("/api/v1/orders", headers=cust, json={"offer_id": off["id"], "car_id": car,
                                                               "payment_method": "company"}).status_code == 422
+
+
+def test_withdraw_keeps_cash_and_ends_gift(client):
+    admin = login(client, "0555555555", role="admin")
+    cust = login(client, "0551235002")
+    car = _car(client, cust)
+    client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 1000, "method": "transfer"})
+    t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
+    client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True})
+    off = _ws_offer(client)
+    o = client.post("/api/v1/orders", headers=cust, json={"offer_id": off["id"], "car_id": car, "payment_method": "wallet"}).json()
+    w = client.get("/api/v1/me/wallet", headers=cust).json()
+    assert (w["cash"], w["gift"]) == (1000 - o["total"], 30)
+    # can't take out the gift
+    assert client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": w["cash"] + 1}).status_code == 422
+    r = client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 200}).json()
+    assert r["gift_lost"] == 30
+    assert client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 10}).status_code == 409
+    wd = next(x for x in client.get("/api/v1/admin/withdrawals", headers=admin).json() if x["status"] == "pending")
+    client.post(f"/api/v1/admin/withdrawals/{wd['id']}", headers=admin, json={"confirm": True})
+    w = client.get("/api/v1/me/wallet", headers=cust).json()
+    assert (w["cash"], w["gift"]) == (800 - o["total"], 0)
+    # a cancelled wallet order puts each part back where it came from
+    client.post(f"/api/v1/orders/{o['id']}/cancel", headers=cust, json={"reason": "تغيرت الخطة"})
+    w = client.get("/api/v1/me/wallet", headers=cust).json()
+    assert (w["cash"], w["gift"]) == (800, 0)
+    stats = client.get("/api/v1/admin/stats", headers=admin).json()["wallets"]
+    assert stats["bonus_forfeited"] == 30

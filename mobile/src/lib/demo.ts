@@ -15,7 +15,7 @@ const S = {
   commission_workshop: 0.15, commission_parts_commercial: 0.1, commission_genuine: 0.06, loyalty_workshop: 0.05, loyalty_shop: 0.02,
   point_value: 0.05, redemption_share: 0.5,
   no_show_limit: 3, no_show_suspend_days: 14,
-  wallet_bonus: 0.02, wallet_bonus_transfer: 0.03, topup_bonus_min: 500, tow_fee: 150,
+  wallet_bonus: 0.01, wallet_bonus_company: 0.02, wallet_bonus_transfer: 0.03, topup_bonus_min: 500, tow_fee: 150,
   fee_to_workshop: 25, fee_to_customer: 35, silver: 3000, platinum: 10000, silver_bonus: 0.1, platinum_bonus: 0.2,
 };
 
@@ -252,23 +252,34 @@ const carOk = (car: Any, uid: number) => !!car && (car.company_id ? car.company_
 const myCars = (uid: number) => db.cars.filter((c: Any) => carOk(c, uid));
 const walletOwner = (uid: number): [string, number] => { const c = companyOf(uid); return c ? ["company", c.id] : ["user", uid]; };
 const walletBalance = (t: string, id: number) => r2(db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reduce((a: number, e: Any) => a + e.amount, 0));
-const walletAdd = (t: string, id: number, amount: number, kind: string, note: string, order_id: number | null = null) =>
-  db.wallet.push({ id: newId("wallet"), owner_type: t, owner_id: id, amount: r2(amount), kind, note, order_id, created_at: now() });
+const walletAdd = (t: string, id: number, amount: number, kind: string, note: string, order_id: number | null = null, bucket = "cash") =>
+  db.wallet.push({ id: newId("wallet"), owner_type: t, owner_id: id, amount: r2(amount), kind, note, order_id, bucket, created_at: now() });
+const walletParts = (t: string, id: number) => {
+  const mine = db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id);
+  const sum = (b: string) => r2(mine.filter((e: Any) => e.bucket === b).reduce((a: number, e: Any) => a + e.amount, 0));
+  return { cash: sum("cash"), gift: sum("gift") };
+};
 function walletCharge(uid: number, amount: number, orderId: number, note: string) {
   if (amount <= 0) return;
   const [t, id] = walletOwner(uid);
   const floor = t === "company" && byId("companies", id).billing === "monthly" ? -byId("companies", id).credit_limit : 0;
-  if (walletBalance(t, id) - amount < floor - 1e-9) fail(402, "الرصيد ما يكفي. اشحن المحفظة أو اختر طريقة دفع ثانية");
-  walletAdd(t, id, -amount, "spend", note, orderId);
+  const { cash, gift } = walletParts(t, id);
+  if (cash + gift - amount < floor - 1e-9) fail(402, "الرصيد ما يكفي. اشحن المحفظة أو اختر طريقة دفع ثانية");
+  const fromGift = Math.min(amount - Math.min(amount, Math.max(cash, 0)), Math.max(gift, 0)); // cash first, the gift last
+  if (amount - fromGift > 0) walletAdd(t, id, -(amount - fromGift), "spend", note, orderId, "cash");
+  if (fromGift > 0) walletAdd(t, id, -fromGift, "spend", note, orderId, "gift");
 }
 function walletRefund(o: Any) {
-  const spent = db.wallet.filter((e: Any) => e.order_id === o.id);
-  const net = -spent.reduce((a: number, e: Any) => a + e.amount, 0);
-  if (net > 0) walletAdd(spent[0].owner_type, spent[0].owner_id, net, "refund", "إرجاع طلب ملغي", o.id);
+  for (const b of ["cash", "gift"]) {
+    const spent = db.wallet.filter((e: Any) => e.order_id === o.id && e.bucket === b);
+    const net = -spent.reduce((a: number, e: Any) => a + e.amount, 0);
+    if (net > 0) walletAdd(spent[0].owner_type, spent[0].owner_id, net, "refund", "إرجاع طلب ملغي", o.id, b);
+  }
 }
 const companySpend = (cid: number, since: Date) => r2(db.orders.filter((o: Any) => o.company_id === cid && o.status !== "cancelled"
   && !["pending", "rejected"].includes(o.approval) && Date.parse(o.created_at) >= since.getTime()).reduce((a: number, o: Any) => a + o.total, 0));
-const bonusRate = (method: string, amount: number) => (["transfer", "sadad"].includes(method) && amount >= S.topup_bonus_min ? S.wallet_bonus_transfer : S.wallet_bonus);
+const bonusRate = (t: string, method: string, amount: number) => (["transfer", "sadad"].includes(method) && amount >= S.topup_bonus_min
+  ? S.wallet_bonus_transfer : t === "company" ? S.wallet_bonus_company : S.wallet_bonus);
 const KIND_NAMES: Record<string, string> = { parts: "قطع غيار", tires: "كفرات", batteries: "بطاريات", oils: "زيوت" };
 function maintenance(cars: Any[]) {
   const ids = cars.map((c) => c.id);
@@ -311,7 +322,7 @@ function maintenance(cars: Any[]) {
   };
   const cars = [mkCar("Hilux", 2021, "أ ب ج 1234", true), mkCar("Hiace", 2019, "د هـ و 5678", false), mkCar("Camry", 2022, "ر س ص 9012", false)];
   walletAdd("company", c.id, 10000, "topup", "تحويل بنكي");
-  walletAdd("company", c.id, 300, "bonus", "3%");
+  walletAdd("company", c.id, 300, "bonus", "3%", null, "gift");
   const wr = db.partners.find((p: Any) => p.code === "WR-1001").id;
   const svc = (name: string) => db.offers.find((o: Any) => o.partner_id === wr && byId("services", o.service_def_id).name === name)
     ?? db.offers.find((o: Any) => o.partner_id === wr);
@@ -508,12 +519,24 @@ on("GET", "/me/points", () => {
 on("GET", "/me/maintenance", () => maintenance(myCars(needCustomer())));
 on("GET", "/me/wallet", () => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
-  return { balance: walletBalance(t, id), owner: t, bonus: { base: S.wallet_bonus, transfer: S.wallet_bonus_transfer, min: S.topup_bonus_min },
+  const { cash, gift } = walletParts(t, id);
+  return { balance: r2(cash + gift), cash, gift, owner: t, pending_withdrawal: null,
+    bonus: { base: t === "company" ? S.wallet_bonus_company : S.wallet_bonus, transfer: S.wallet_bonus_transfer, min: S.topup_bonus_min },
     entries: db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reverse().slice(0, 100)
-      .map((e: Any) => ({ amount: e.amount, kind: e.kind, note: e.note, order_id: e.order_id, at: e.created_at })),
+      .map((e: Any) => ({ amount: e.amount, kind: e.kind, bucket: e.bucket, note: e.note, order_id: e.order_id, at: e.created_at })),
     pending_topups: db.topups.filter((x: Any) => x.owner_type === t && x.owner_id === id && x.status === "pending")
       .map((x: Any) => ({ id: x.id, amount: x.amount, method: x.method, at: x.created_at })),
-    note: "الرصيد يُستخدم داخل ترباس بس، وما ينسحب نقد." };
+    note: "رصيدك قسمين: الكاش اللي شحنته تقدر تسحبه، وهدية ترباس تنصرف على الطلبات بس وتنصرف آخر شي. لو سحبت، تنتهي الهدية." };
+});
+on("POST", "/me/wallet/withdraw-request", ({ b }) => {
+  const uid = needCustomer(), [t, id] = walletOwner(uid);
+  if (t === "company" && userOf(uid).company_role !== "manager") fail(403, "السحب من محفظة الشركة لمسؤول الشركة");
+  const { cash, gift } = walletParts(t, id), amount = Number(b.amount);
+  if (!(amount > 0) || amount > cash + 1e-9) fail(422, `تقدر تسحب لين ${cash} ريال (الكاش بس، الهدية ما تنسحب)`);
+  // in the demo the withdrawal goes through at once; in the real app the admin sends the money, then confirms
+  walletAdd(t, id, -amount, "withdraw", "سحب");
+  if (gift > 0) walletAdd(t, id, -gift, "forfeit", "", null, "gift");
+  return { id: 1, gift_lost: gift, how: `بالتجربة انسحب المبلغ مباشرة${gift > 0 ? ` وانتهت الهدية (${gift} ريال)` : ""}. بالتطبيق الحقيقي نرجعه لنفس الحساب اللي حولت منه.` };
 });
 on("POST", "/me/wallet/topup-request", ({ b }) => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
@@ -522,12 +545,12 @@ on("POST", "/me/wallet/topup-request", ({ b }) => {
   if (!(amount >= 50 && amount <= 500000)) fail(422, "أقل شحن 50 ريال");
   if (["mada", "apple_pay", "stc_pay"].includes(method)) fail(409, "الشحن بمدى وApple Pay وSTC Pay يتفعّل بعد ربط مزود الدفع");
   // in the demo the money "arrives" at once so you can see the bonus; in the real app the admin confirms it first
-  const rate = bonusRate(method, amount), bonus = r2(amount * rate);
+  const rate = bonusRate(t, method, amount), bonus = r2(amount * rate);
   db.topups.push({ id: newId("topups"), owner_type: t, owner_id: id, amount, method, status: "confirmed", created_at: now() });
   walletAdd(t, id, amount, "topup", method === "sadad" ? "فاتورة سداد" : "تحويل بنكي");
-  walletAdd(t, id, bonus, "bonus", `${Math.round(rate * 100)}%`);
+  walletAdd(t, id, bonus, "bonus", `${Math.round(rate * 100)}%`, null, "gift");
   return { id: db.topups.length, method, bonus_rate: rate, bonus,
-    how: `بالتجربة انضاف المبلغ مباشرة مع ${bonus} ريال زيادة. بالتطبيق الحقيقي ${method === "sadad" ? "تطلع لك فاتورة سداد تدفعها من بنكك" : "تحوّل لحساب ترباس"} وأول ما يوصل المبلغ ينضاف.` };
+    how: `بالتجربة انضاف المبلغ مباشرة مع ${bonus} ريال هدية. بالتطبيق الحقيقي ${method === "sadad" ? "تطلع لك فاتورة سداد تدفعها من بنكك" : "تحوّل لحساب ترباس"} وأول ما يوصل المبلغ ينضاف.` };
 });
 // company dashboard
 const member = () => { const uid = needCustomer(), c = companyOf(uid); return c ? { u: userOf(uid), c } : fail(404, "حسابك مو تابع لشركة"); };

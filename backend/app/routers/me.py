@@ -10,12 +10,12 @@ from ..config import get_settings
 from ..db import get_db
 from ..models import (
     AuthSession, Car, Company, Order, PointsEntry, Reward, ServiceDef, TopupRequest, User, VehicleGeneration, VehicleModel,
-    WalletEntry, utcnow,
+    WalletEntry, WithdrawRequest, utcnow,
 )
 from ..security import Principal, require_customer
 from ..services import (
     annual_spend, car_owner_ok, car_summary, maintenance_summary, next_expiry, no_shows, point_value, points_balance, rates,
-    tier_for, topup_bonus_rate, wallet_balance, wallet_owner,
+    tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts,
 )
 
 router = APIRouter(prefix="/me", tags=["me"])
@@ -82,14 +82,43 @@ def my_wallet(p: Principal = Depends(require_customer), db: Session = Depends(ge
                          .order_by(WalletEntry.id.desc()).limit(50))
     pending = db.scalars(select(TopupRequest).where(TopupRequest.owner_type == otype, TopupRequest.owner_id == oid,
                                                     TopupRequest.status == "pending"))
-    return {"balance": wallet_balance(db, otype, oid), "owner": otype,
-            "bonus": {"base": rates(db)["wallet_bonus"], "transfer": rates(db)["wallet_bonus_transfer"],
-                      "min": rates(db)["topup_bonus_min"]},
-            "entries": [{"amount": e.amount, "kind": e.kind, "note": e.note, "order_id": e.order_id,
+    cash, gift = wallet_parts(db, otype, oid)
+    r = rates(db)
+    wd = db.scalar(select(WithdrawRequest).where(WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
+                                                WithdrawRequest.status == "pending"))
+    return {"balance": round(cash + gift, 2), "cash": cash, "gift": gift, "owner": otype,
+            "bonus": {"base": r["wallet_bonus_company"] if otype == "company" else r["wallet_bonus"],
+                      "transfer": r["wallet_bonus_transfer"], "min": r["topup_bonus_min"]},
+            "entries": [{"amount": e.amount, "kind": e.kind, "bucket": e.bucket, "note": e.note, "order_id": e.order_id,
                          "at": e.created_at.isoformat()} for e in entries],
+            "pending_withdrawal": {"id": wd.id, "amount": wd.amount} if wd else None,
             "pending_topups": [{"id": t.id, "amount": t.amount, "method": t.method, "at": t.created_at.isoformat()}
                                for t in pending],
-            "note": "الرصيد يُستخدم داخل ترباس بس، وما ينسحب نقد."}
+            "note": "رصيدك قسمين: الكاش اللي شحنته تقدر تسحبه، وهدية ترباس تنصرف على الطلبات بس وتنصرف آخر شي. "
+                    "لو سحبت، تنتهي الهدية."}
+
+
+class WithdrawIn(BaseModel):
+    amount: float = Field(gt=0, le=10_000_000)
+
+
+@router.post("/wallet/withdraw-request", status_code=201)
+def withdraw_request(body: WithdrawIn, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
+    otype, oid = wallet_owner(db, p.id)
+    if otype == "company" and _user(db, p).company_role != "manager":
+        raise HTTPException(403, "السحب من محفظة الشركة لمسؤول الشركة")
+    cash, gift = wallet_parts(db, otype, oid)
+    if body.amount > cash + 1e-9:
+        raise HTTPException(422, f"تقدر تسحب لين {cash} ريال (الكاش بس، الهدية ما تنسحب)")
+    if db.scalar(select(WithdrawRequest).where(WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
+                                               WithdrawRequest.status == "pending")):
+        raise HTTPException(409, "عندك طلب سحب ينتظر")
+    w = WithdrawRequest(owner_type=otype, owner_id=oid, amount=round(body.amount, 2))
+    db.add(w)
+    db.commit()
+    return {"id": w.id, "gift_lost": gift,
+            "how": "بنرجع المبلغ لنفس الحساب اللي حولت منه، وأول ما يوصلك ينخصم من رصيدك"
+                   + (f"، وتنتهي هديتك ({gift} ريال)." if gift > 0 else ".")}
 
 
 class TopupIn(BaseModel):
@@ -110,7 +139,7 @@ def topup_request(body: TopupIn, p: Principal = Depends(require_customer), db: S
     t = TopupRequest(owner_type=otype, owner_id=oid, amount=round(body.amount, 2), method=body.method)
     db.add(t)
     db.commit()
-    bonus = topup_bonus_rate(db, body.method, body.amount)
+    bonus = topup_bonus_rate(db, otype, body.method, body.amount)
     how = ("بنصدر لك فاتورة سداد بالمبلغ تدفعها من تطبيق بنكك، وأول ما تندفع ينضاف الرصيد." if body.method == "sadad"
            else "حوّل المبلغ لحساب ترباس البنكي، وأول ما يوصل ينضاف الرصيد.")
     return {"id": t.id, "method": body.method, "bonus_rate": bonus, "bonus": round(body.amount * bonus, 2), "how": how}

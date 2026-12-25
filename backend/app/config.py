@@ -44,7 +44,8 @@ class Settings(BaseSettings):
     point_value_sar: float = 0.05  # each point is backed by this much in the loyalty fund (1 point per SAR at workshops)
     points_expire_days: int = 730  # points expire two years after they're earned
     # extra credit on a wallet top-up, paid from Terbas's commission (never the loyalty fund); admin may set 0-3%
-    wallet_bonus: float = 0.02  # everyone, the usual rate
+    wallet_bonus: float = 0.01  # individuals: under the minimum or other methods
+    wallet_bonus_company: float = 0.02  # companies: under the minimum or other methods
     wallet_bonus_transfer: float = 0.03  # bank transfer or SADAD (cheapest to receive), at or above the minimum
     topup_bonus_min: float = 500  # SAR; smaller transfers get the usual rate (each one is matched by hand)
     tow_fee: float = 150  # tow truck to the workshop and back, Riyadh, estimate

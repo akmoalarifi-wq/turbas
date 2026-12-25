@@ -1,7 +1,7 @@
 import { router, useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import { api } from "../../lib/api";
+import { api, sar } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { C, Card, Chip, Loading, Screen, T, Title } from "../../components/ui";
 
@@ -62,6 +62,15 @@ export default function HomeScreen() {
             <Text style={{ fontSize: 16, fontWeight: "600", textAlign: "right" }}>{car?.label ?? "أضف سيارتك"}</Text>
           </View>
           <Text style={{ color: C.brand }}>سياراتي ‹</Text>
+        </Pressable>
+        <Pressable onPress={() => router.push("/wallet")} style={{ flexDirection: "row-reverse", alignItems: "center", backgroundColor: "#fff",
+          borderRadius: 12, borderWidth: 1, borderColor: C.border, padding: 12, marginBottom: 8 }}>
+          <Text style={{ fontSize: 20, marginLeft: 8 }}>💳</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: C.muted, fontSize: 12, textAlign: "right" }}>{me?.company ? `رصيد ${me.company.name}` : "رصيدك"}</Text>
+            <Text style={{ fontSize: 16, fontWeight: "600", textAlign: "right" }}>{sar(me?.wallet ?? 0)}</Text>
+          </View>
+          <Text style={{ color: C.brand }}>المحفظة ‹</Text>
         </Pressable>
         <T bold>المنطقة الصناعية</T>
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>

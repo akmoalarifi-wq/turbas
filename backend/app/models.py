@@ -467,10 +467,26 @@ class WalletEntry(Base):
     owner_type: Mapped[str] = mapped_column(String(10), index=True)  # company | user
     owner_id: Mapped[int] = mapped_column(Integer, index=True)
     amount: Mapped[float] = mapped_column(Float)  # + top-up / bonus / refund, - spend
-    kind: Mapped[str] = mapped_column(String(10))  # topup | bonus | spend | refund | payment (monthly settle)
+    kind: Mapped[str] = mapped_column(String(10))  # topup | bonus | spend | refund | payment | withdraw | forfeit
+    # cash: what they paid in, can be withdrawn. gift: the top-up bonus from Terbas, only spent on orders, spent last,
+    # and gone if they withdraw.
+    bucket: Mapped[str] = mapped_column(String(5), default="cash", server_default="cash")
     note: Mapped[str] = mapped_column(String(200), default="")
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class WithdrawRequest(Base):
+    """Taking cash out of a wallet. The admin sends it back to the account it came from, then confirms.
+    Any gift balance disappears when a withdrawal goes through."""
+    __tablename__ = "withdraw_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_type: Mapped[str] = mapped_column(String(10), index=True)
+    owner_id: Mapped[int] = mapped_column(Integer, index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # pending | confirmed | rejected
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class TopupRequest(Base):
