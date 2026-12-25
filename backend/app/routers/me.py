@@ -15,7 +15,7 @@ from ..models import (
 from ..security import Principal, require_customer
 from ..services import (
     annual_spend, car_owner_ok, car_summary, maintenance_summary, next_expiry, no_shows, point_value, points_balance, rates,
-    tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts,
+    gift_clawback_due, lock_wallet, tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts, withdrawable,
 )
 
 router = APIRouter(prefix="/me", tags=["me"])
@@ -87,6 +87,7 @@ def my_wallet(p: Principal = Depends(require_customer), db: Session = Depends(ge
     wd = db.scalar(select(WithdrawRequest).where(WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
                                                 WithdrawRequest.status == "pending"))
     return {"balance": round(cash + gift, 2), "cash": cash, "gift": gift, "owner": otype,
+            "withdrawable": withdrawable(db, otype, oid),
             "bonus": {"base": r["wallet_bonus_company"] if otype == "company" else r["wallet_bonus"],
                       "transfer": r["wallet_bonus_transfer"], "min": r["topup_bonus_min"]},
             "entries": [{"amount": e.amount, "kind": e.kind, "bucket": e.bucket, "note": e.note, "order_id": e.order_id,
@@ -107,18 +108,32 @@ def withdraw_request(body: WithdrawIn, p: Principal = Depends(require_customer),
     otype, oid = wallet_owner(db, p.id)
     if otype == "company" and _user(db, p).company_role != "manager":
         raise HTTPException(403, "السحب من محفظة الشركة لمسؤول الشركة")
-    cash, gift = wallet_parts(db, otype, oid)
-    if body.amount > cash + 1e-9:
-        raise HTTPException(422, f"تقدر تسحب لين {cash} ريال (الكاش بس، الهدية ما تنسحب)")
+    lock_wallet(db, otype, oid)
     if db.scalar(select(WithdrawRequest).where(WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
                                                WithdrawRequest.status == "pending")):
         raise HTTPException(409, "عندك طلب سحب ينتظر")
-    w = WithdrawRequest(owner_type=otype, owner_id=oid, amount=round(body.amount, 2))
+    cash, gift = wallet_parts(db, otype, oid)
+    due = gift_clawback_due(db, otype, oid)
+    can = round(max(0.0, cash - due), 2)
+    if body.amount > can + 1e-9:
+        extra = f"، وانخصم {due} ريال هدية صرفتها قبل ما تصرف الكاش اللي جابها" if due > 0 else ""
+        raise HTTPException(422, f"تقدر تسحب لين {can} ريال (الكاش بس{extra})")
+    amount = round(body.amount, 2)
+    w = WithdrawRequest(owner_type=otype, owner_id=oid, amount=amount, clawback=due, gift_forfeited=max(gift, 0))
     db.add(w)
+    # held right away, so it can't be spent while the money is on its way back
+    db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-amount, kind="withdraw", note="سحب قيد المراجعة"))
+    if due > 0:
+        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-due, kind="clawback",
+                           note="هدية صرفتها قبل ما تصرف الكاش اللي جابها"))
+    if gift > 0:
+        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-gift, kind="forfeit", bucket="gift",
+                           note="الهدية تنتهي مع السحب"))
     db.commit()
-    return {"id": w.id, "gift_lost": gift,
-            "how": "بنرجع المبلغ لنفس الحساب اللي حولت منه، وأول ما يوصلك ينخصم من رصيدك"
-                   + (f"، وتنتهي هديتك ({gift} ريال)." if gift > 0 else ".")}
+    return {"id": w.id, "gift_lost": max(gift, 0), "clawback": due,
+            "how": "بنرجع المبلغ لنفس الحساب اللي حولت منه"
+                   + (f"، وتنتهي هديتك ({gift} ريال)" if gift > 0 else "")
+                   + (f"، وانخصم {due} ريال مقابل هدية صرفتها" if due > 0 else "") + "."}
 
 
 class TopupIn(BaseModel):

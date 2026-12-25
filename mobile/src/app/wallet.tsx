@@ -5,10 +5,10 @@ import { api, sar } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { Button, C, Card, Chip, ErrorText, Input, Loading, T } from "../components/ui";
 
-type Wallet = { balance: number; cash: number; gift: number; owner: string; pending_withdrawal: { id: number; amount: number } | null; bonus: { base: number; transfer: number; min: number }; note: string;
+type Wallet = { balance: number; cash: number; gift: number; withdrawable: number; owner: string; pending_withdrawal: { id: number; amount: number } | null; bonus: { base: number; transfer: number; min: number }; note: string;
   entries: { amount: number; kind: string; bucket: string; note: string; at: string }[]; pending_topups: { id: number; amount: number; method: string }[] };
 const KIND: Record<string, string> = { topup: "شحن", bonus: "🎁 هدية ترباس", spend: "طلب", refund: "إرجاع", payment: "سداد",
-  withdraw: "سحب", forfeit: "🎁 الهدية انتهت مع السحب" };
+  withdraw: "سحب", forfeit: "🎁 الهدية انتهت مع السحب", clawback: "خصم هدية" };
 
 /** المحفظة: prepaid credit with a bonus, for companies and individuals. */
 export default function WalletScreen() {
@@ -69,13 +69,14 @@ export default function WalletScreen() {
         </Card>
       )}
       {w.pending_topups.map((t) => <T key={t.id} muted>شحن {sar(t.amount)} ينتظر التأكيد</T>)}
-      {canTopup && (w.pending_withdrawal ? <T muted>طلب سحب {sar(w.pending_withdrawal.amount)} قيد المراجعة</T> : w.cash > 0 && (
+      {canTopup && (w.pending_withdrawal ? <T muted>طلب سحب {sar(w.pending_withdrawal.amount)} قيد المراجعة</T> : w.withdrawable > 0 && (
         <Card>
           <T bold>سحب الكاش</T>
-          <Input placeholder={`المبلغ (لين ${sar(w.cash)})`} keyboardType="number-pad" value={out} onChangeText={(v) => { setOut(v.replace(/\D/g, "")); setSure(false); }} />
+          {w.withdrawable < w.cash && <T muted>تقدر تسحب {sar(w.withdrawable)}، لأنك صرفت من الهدية قبل ما تصرف الكاش اللي جابها، فينخصم الفرق.</T>}
+          <Input placeholder={`المبلغ (لين ${sar(w.withdrawable)})`} keyboardType="number-pad" value={out} onChangeText={(v) => { setOut(v.replace(/\D/g, "")); setSure(false); }} />
           {w.gift > 0 && <T>تنبيه: لو سحبت تنتهي هديتك ({sar(w.gift)}) وما ترجع.</T>}
           <Button kind={sure ? "primary" : "ghost"} title={sure ? "أكيد، اطلب السحب" : "اطلب السحب"}
-            disabled={!(Number(out) > 0 && Number(out) <= w.cash)} onPress={async () => {
+            disabled={!(Number(out) > 0 && Number(out) <= w.withdrawable)} onPress={async () => {
               if (w.gift > 0 && !sure) { setSure(true); return; }
               setErr(null);
               try { const r = await api<{ how: string }>("/me/wallet/withdraw-request", { body: { amount: Number(out) } }); setMsg(r.how); setOut(""); setSure(false); await load(); }

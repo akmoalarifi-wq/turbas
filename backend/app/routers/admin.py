@@ -14,7 +14,7 @@ from ..models import (
     ServiceDef, TopupRequest, User, WalletEntry, WarrantyReview, WithdrawRequest, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
-from ..services import RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, wallet_balance, wallet_parts
+from ..services import RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, wallet_balance, wallet_parts, wallet_refund
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -183,14 +183,22 @@ def topups(db: Session = Depends(get_db)):
 class TopupDecisionIn(BaseModel):
     confirm: bool
     amount: float | None = Field(default=None, gt=0, le=10_000_000)  # what actually arrived, if different
+    bank_ref: str | None = Field(default=None, max_length=40)  # the transfer's reference as the bank statement shows it
 
 
 @router.post("/topups/{topup_id}")
 def decide_topup(topup_id: int, body: TopupDecisionIn, db: Session = Depends(get_db)):
     """Confirm once the transfer is in the bank: adds the amount, plus the bonus paid from Terbas's commission."""
-    t = db.get(TopupRequest, topup_id)
+    t = db.scalar(select(TopupRequest).where(TopupRequest.id == topup_id).with_for_update())
     if not t or t.status != "pending":
-        raise HTTPException(404, "ما فيه طلب ينتظر")
+        raise HTTPException(404, "ما فيه طلب ينتظر")  # a top-up can only be confirmed once
+    if body.confirm:
+        ref = (body.bank_ref or "").strip()
+        if len(ref) < 4:
+            raise HTTPException(422, "اكتب رقم العملية من كشف حسابك البنكي. لا تأكد من صورة إيصال")
+        if db.scalar(select(TopupRequest.id).where(TopupRequest.reference == ref, TopupRequest.status == "confirmed")):
+            raise HTTPException(409, "هالعملية البنكية مأكد عليها شحن ثاني")
+        t.reference = ref
     t.status, t.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
     if body.confirm:
         amount = round(body.amount or t.amount, 2)
@@ -214,9 +222,8 @@ def _owner_name(db: Session, owner_type: str, owner_id: int) -> str:
 def withdrawals(db: Session = Depends(get_db)):
     out = []
     for w in db.scalars(select(WithdrawRequest).order_by(WithdrawRequest.id.desc()).limit(200)):
-        cash, gift = wallet_parts(db, w.owner_type, w.owner_id)
         out.append({"id": w.id, "who": _owner_name(db, w.owner_type, w.owner_id), "amount": w.amount, "status": w.status,
-                    "cash_now": cash, "gift_now": gift, "at": w.created_at.isoformat()})
+                    "clawback": w.clawback, "gift_forfeited": w.gift_forfeited, "at": w.created_at.isoformat()})
     return out
 
 
@@ -227,17 +234,16 @@ class WithdrawDecisionIn(BaseModel):
 @router.post("/withdrawals/{wid}")
 def decide_withdrawal(wid: int, body: WithdrawDecisionIn, db: Session = Depends(get_db)):
     """Confirm after sending the money back to the account it came from. The gift balance disappears."""
-    w = db.get(WithdrawRequest, wid)
+    w = db.scalar(select(WithdrawRequest).where(WithdrawRequest.id == wid).with_for_update())
     if not w or w.status != "pending":
         raise HTTPException(404, "ما فيه طلب ينتظر")
-    if body.confirm:
-        cash, gift = wallet_parts(db, w.owner_type, w.owner_id)
-        if w.amount > cash + 1e-9:
-            raise HTTPException(409, f"الكاش الحين {cash} ريال بس، أقل من المطلوب")
-        db.add(WalletEntry(owner_type=w.owner_type, owner_id=w.owner_id, amount=-w.amount, kind="withdraw", note="سحب"))
-        if gift > 0:
-            db.add(WalletEntry(owner_type=w.owner_type, owner_id=w.owner_id, amount=-gift, kind="forfeit", bucket="gift",
-                               note="الهدية تنتهي مع السحب"))
+    # the money was already held when they asked; rejecting gives it all back, gift included
+    if not body.confirm:
+        for kind, bucket, amount in (("withdraw", "cash", w.amount), ("clawback", "cash", w.clawback),
+                                     ("forfeit", "gift", w.gift_forfeited)):
+            if amount > 0:
+                db.add(WalletEntry(owner_type=w.owner_type, owner_id=w.owner_id, amount=amount, kind=kind, bucket=bucket,
+                                   note="رفض السحب، رجع الرصيد"))
     w.status, w.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
     db.commit()
     return {"ok": True, "balance": wallet_balance(db, w.owner_type, w.owner_id)}
@@ -276,6 +282,7 @@ def decide_cancel(req_id: int, body: DecisionIn, db: Session = Depends(get_db)):
         red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
         if red:
             db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+        wallet_refund(db, o)
         if o.payment_status == "paid":
             o.payment_status = "refund_pending"
     db.commit()

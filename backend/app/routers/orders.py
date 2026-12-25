@@ -448,6 +448,7 @@ def mark_no_show(order_id: int, bg: BackgroundTasks, p: Principal = Depends(requ
     if o.appointment_at and utcnow() < o.appointment_at:
         raise HTTPException(409, "ما جا موعده للحين")
     o.status, o.cancelled_by, o.no_show, o.cancel_reason = "cancelled", "partner", True, "العميل ما حضر"
+    wallet_refund(db, o)
     red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
     if red:
         db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))

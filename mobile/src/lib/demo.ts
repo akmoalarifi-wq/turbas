@@ -269,11 +269,34 @@ function walletCharge(uid: number, amount: number, orderId: number, note: string
   if (amount - fromGift > 0) walletAdd(t, id, -(amount - fromGift), "spend", note, orderId, "cash");
   if (fromGift > 0) walletAdd(t, id, -fromGift, "spend", note, orderId, "gift");
 }
+db.withdrawals = [];
+// gift is earned as the topped-up cash is really spent; gift used beyond that comes off a withdrawal
+function giftOwed(t: string, id: number) {
+  const rows = db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id);
+  const sum = (f: (e: Any) => boolean) => rows.filter(f).reduce((a: number, e: Any) => a + e.amount, 0);
+  const taken = -sum((e) => e.kind === "clawback");
+  const topped = sum((e) => e.kind === "topup"), granted = sum((e) => e.kind === "bonus");
+  if (topped <= 0 || granted <= 0) return { owed: 0, taken: r2(taken) };
+  const live = (e: Any) => !!e.order_id && byId("orders", e.order_id)?.status !== "cancelled";
+  const cashUsed = -sum((e) => e.bucket === "cash" && ["spend", "refund"].includes(e.kind) && live(e));
+  const giftUsed = -sum((e) => e.bucket === "gift" && ["spend", "refund"].includes(e.kind) && live(e));
+  return { owed: r2(Math.max(0, giftUsed - granted * Math.min(1, Math.max(cashUsed, 0) / topped))), taken: r2(taken) };
+}
+const clawbackDue = (t: string, id: number) => { const g = giftOwed(t, id); return r2(Math.max(0, g.owed - g.taken)); };
 function walletRefund(o: Any) {
   for (const b of ["cash", "gift"]) {
     const spent = db.wallet.filter((e: Any) => e.order_id === o.id && e.bucket === b);
     const net = -spent.reduce((a: number, e: Any) => a + e.amount, 0);
-    if (net > 0) walletAdd(spent[0].owner_type, spent[0].owner_id, net, "refund", "إرجاع طلب ملغي", o.id, b);
+    if (net <= 0) continue;
+    const [t, id] = [spent[0].owner_type, spent[0].owner_id];
+    walletAdd(t, id, net, "refund", "إرجاع طلب ملغي", o.id, b); // gift back to gift, never to cash
+    if (b === "gift" && db.withdrawals.some((w: Any) => w.owner_type === t && w.owner_id === id && w.created_at >= spent[0].created_at))
+      walletAdd(t, id, -net, "forfeit", "الهدية انتهت مع السحب", o.id, "gift");
+  }
+  const any = db.wallet.find((e: Any) => e.order_id === o.id);
+  if (any) {
+    const g = giftOwed(any.owner_type, any.owner_id);
+    if (g.taken - g.owed > 0) walletAdd(any.owner_type, any.owner_id, r2(g.taken - g.owed), "clawback", "إرجاع خصم الهدية");
   }
 }
 const companySpend = (cid: number, since: Date) => r2(db.orders.filter((o: Any) => o.company_id === cid && o.status !== "cancelled"
@@ -520,7 +543,7 @@ on("GET", "/me/maintenance", () => maintenance(myCars(needCustomer())));
 on("GET", "/me/wallet", () => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
   const { cash, gift } = walletParts(t, id);
-  return { balance: r2(cash + gift), cash, gift, owner: t, pending_withdrawal: null,
+  return { balance: r2(cash + gift), cash, gift, owner: t, pending_withdrawal: null, withdrawable: r2(Math.max(0, cash - clawbackDue(t, id))),
     bonus: { base: t === "company" ? S.wallet_bonus_company : S.wallet_bonus, transfer: S.wallet_bonus_transfer, min: S.topup_bonus_min },
     entries: db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reverse().slice(0, 100)
       .map((e: Any) => ({ amount: e.amount, kind: e.kind, bucket: e.bucket, note: e.note, order_id: e.order_id, at: e.created_at })),
@@ -531,12 +554,16 @@ on("GET", "/me/wallet", () => {
 on("POST", "/me/wallet/withdraw-request", ({ b }) => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
   if (t === "company" && userOf(uid).company_role !== "manager") fail(403, "السحب من محفظة الشركة لمسؤول الشركة");
-  const { cash, gift } = walletParts(t, id), amount = Number(b.amount);
-  if (!(amount > 0) || amount > cash + 1e-9) fail(422, `تقدر تسحب لين ${cash} ريال (الكاش بس، الهدية ما تنسحب)`);
-  // in the demo the withdrawal goes through at once; in the real app the admin sends the money, then confirms
+  const { cash, gift } = walletParts(t, id), amount = Number(b.amount), due = clawbackDue(t, id), can = r2(Math.max(0, cash - due));
+  if (!(amount > 0) || amount > can + 1e-9)
+    fail(422, `تقدر تسحب لين ${can} ريال (الكاش بس${due > 0 ? `، وانخصم ${due} ريال هدية صرفتها قبل ما تصرف الكاش اللي جابها` : ""})`);
+  // in the demo the withdrawal goes through at once; in the real app it's held, the admin sends the money, then confirms
+  db.withdrawals.push({ owner_type: t, owner_id: id, amount, created_at: now() });
   walletAdd(t, id, -amount, "withdraw", "سحب");
+  if (due > 0) walletAdd(t, id, -due, "clawback", "هدية صرفتها قبل ما تصرف الكاش اللي جابها");
   if (gift > 0) walletAdd(t, id, -gift, "forfeit", "", null, "gift");
-  return { id: 1, gift_lost: gift, how: `بالتجربة انسحب المبلغ مباشرة${gift > 0 ? ` وانتهت الهدية (${gift} ريال)` : ""}. بالتطبيق الحقيقي نرجعه لنفس الحساب اللي حولت منه.` };
+  return { id: db.withdrawals.length, gift_lost: gift, clawback: due,
+    how: `بالتجربة انسحب المبلغ مباشرة${gift > 0 ? ` وانتهت الهدية (${gift} ريال)` : ""}${due > 0 ? ` وانخصم ${due} ريال مقابل هدية صرفتها` : ""}. بالتطبيق الحقيقي نرجعه لنفس الحساب اللي حولت منه.` };
 });
 on("POST", "/me/wallet/topup-request", ({ b }) => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);

@@ -95,20 +95,20 @@ const tabs = {
   },
   async topups() {
     const rows = await api("/admin/topups");
-    view().append(el("p", "أكد الشحن بعد ما يوصل المبلغ للحساب. الزيادة تنضاف تلقائياً من عمولة ترباس، مو من صندوق الولاء. قبل الإطلاق: الأرصدة المدفوعة مقدماً قد تحتاج مراجعة من البنك المركزي (ساما)."));
+    view().append(el("p", "أكد الشحن بس بعد ما تشوف المبلغ بكشف حسابك البنكي واكتب رقم العملية، لا تأكد من صورة إيصال. كل عملية بنكية تأكد شحن واحد بس. الزيادة تنضاف تلقائياً من عمولة ترباس، مو من صندوق الولاء. قبل الإطلاق: الأرصدة المدفوعة مقدماً قد تحتاج مراجعة من البنك المركزي (ساما)."));
     view_append(table(rows, [["who", "من"], ["amount", "المبلغ"], [(r) => ({ transfer: "تحويل", sadad: "سداد", card: "بطاقة" }[r.method] || r.method), "الطريقة"],
       [(r) => ({ pending: "ينتظر", confirmed: "مؤكد", rejected: "مرفوض" }[r.status]), "الحالة"], [(r) => r.at.slice(0, 16), "الوقت"]], (r) => {
       if (r.status !== "pending") return;
-      view_append(form([["amount", `المبلغ اللي وصل فعلاً (${r.amount})`, "number"]], "أكد الشحن", async (d) => {
-        await api(`/admin/topups/${r.id}`, { body: { confirm: true, amount: num(d.amount) } }); tabs.topups();
+      view_append(form([["bank_ref", "رقم العملية من كشف الحساب البنكي"], ["amount", `المبلغ اللي وصل فعلاً (${r.amount})`, "number"]], "أكد الشحن", async (d) => {
+        await api(`/admin/topups/${r.id}`, { body: { confirm: true, amount: num(d.amount), bank_ref: d.bank_ref } }); tabs.topups();
       }));
       view_append(form([], "ارفض", async () => { await api(`/admin/topups/${r.id}`, { body: { confirm: false } }); tabs.topups(); }));
     }));
   },
   async withdrawals() {
     const rows = await api("/admin/withdrawals");
-    view().append(el("p", "رجّع المبلغ لنفس الحساب اللي حوّل منه، وبعدها أكد. الهدية تنتهي تلقائياً مع السحب."));
-    view_append(table(rows, [["who", "من"], ["amount", "المبلغ"], ["cash_now", "الكاش الحين"], ["gift_now", "الهدية (تنتهي)"],
+    view().append(el("p", "المبلغ محجوز من رصيده من وقت الطلب. رجّعه لنفس الحساب اللي حوّل منه، وبعدها أكد. لو رفضت، يرجع له الرصيد كامل مع الهدية."));
+    view_append(table(rows, [["who", "من"], ["amount", "المبلغ"], ["clawback", "خصم هدية"], ["gift_forfeited", "هدية انتهت"],
       [(r) => ({ pending: "ينتظر", confirmed: "تم", rejected: "مرفوض" }[r.status]), "الحالة"]], (r) => {
       if (r.status !== "pending") return;
       view_append(form([], "أكد السحب", async () => { await api(`/admin/withdrawals/${r.id}`, { body: { confirm: true } }); tabs.withdrawals(); }));

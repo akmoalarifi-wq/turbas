@@ -32,7 +32,7 @@ def test_fleet_wallet_approval_and_dashboard(client):
     assert r["bonus"] == 300  # companies get 3% by transfer or SADAD
     t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
     assert t["method"] == "sadad"
-    assert client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True, "amount": 9800}).json()["balance"] == 9800 + 294
+    assert client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True, "amount": 9800, "bank_ref": "TRX-1001"}).json()["balance"] == 9800 + 294
     client.post(f"/api/v1/admin/companies/{client.get('/api/v1/company', headers=mgr).json()['company']['id']}/payment",
                 headers=admin, json={"amount": 106})  # round the sample balance to 10,200
     # small order from the driver goes straight to the workshop, paid from the wallet
@@ -95,7 +95,7 @@ def test_individual_wallet_and_maintenance(client):
     client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": False})
     assert client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 500}).json()["bonus"] == 15
     t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
-    client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True})
+    client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True, "bank_ref": "TRX-2001"})
     w = client.get("/api/v1/me/wallet", headers=cust).json()
     assert w["balance"] == 515 and {e["kind"] for e in w["entries"]} == {"topup", "bonus"}
     assert (w["cash"], w["gift"]) == (500, 15)
@@ -114,29 +114,157 @@ def test_individual_wallet_and_maintenance(client):
                                                               "payment_method": "company"}).status_code == 422
 
 
+def _topup(client, admin, who, amount, ref):
+    client.post("/api/v1/me/wallet/topup-request", headers=who, json={"amount": amount, "method": "transfer"})
+    t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
+    return client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True, "bank_ref": ref})
+
+
+def _wallet(client, who):
+    w = client.get("/api/v1/me/wallet", headers=who).json()
+    return w["cash"], w["gift"]
+
+
+def _deliver(client, order_id):
+    ws = login(client, "0500000001", role="partner")
+    client.post(f"/api/v1/orders/{order_id}/confirm", headers=ws)
+    add_part_photos(client, ws, order_id)
+    assert client.post(f"/api/v1/orders/{order_id}/deliver", headers=ws).status_code == 200
+
+
+def _withdraws(client, admin):
+    return [x for x in client.get("/api/v1/admin/withdrawals", headers=admin).json() if x["status"] == "pending"]
+
+
 def test_withdraw_keeps_cash_and_ends_gift(client):
     admin = login(client, "0555555555", role="admin")
     cust = login(client, "0551235002")
     car = _car(client, cust)
-    client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 1000, "method": "transfer"})
-    t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
-    client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True})
+    _topup(client, admin, cust, 1000, "TRX-3001")
     off = _ws_offer(client)
     o = client.post("/api/v1/orders", headers=cust, json={"offer_id": off["id"], "car_id": car, "payment_method": "wallet"}).json()
-    w = client.get("/api/v1/me/wallet", headers=cust).json()
-    assert (w["cash"], w["gift"]) == (1000 - o["total"], 30)
-    # can't take out the gift
-    assert client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": w["cash"] + 1}).status_code == 422
+    _deliver(client, o["id"])
+    assert _wallet(client, cust) == (1000 - o["total"], 30)
+    # the gift can't be taken out; cash can, and the gift ends with it
+    assert client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 1000 - o["total"] + 1}).status_code == 422
     r = client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 200}).json()
-    assert r["gift_lost"] == 30
+    assert r["gift_lost"] == 30 and r["clawback"] == 0
+    # held at once, so it can't be spent while the admin sends it
+    assert _wallet(client, cust) == (800 - o["total"], 0)
     assert client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 10}).status_code == 409
-    wd = next(x for x in client.get("/api/v1/admin/withdrawals", headers=admin).json() if x["status"] == "pending")
+    wd = _withdraws(client, admin)[0]
     client.post(f"/api/v1/admin/withdrawals/{wd['id']}", headers=admin, json={"confirm": True})
-    w = client.get("/api/v1/me/wallet", headers=cust).json()
-    assert (w["cash"], w["gift"]) == (800 - o["total"], 0)
-    # a cancelled wallet order puts each part back where it came from
-    client.post(f"/api/v1/orders/{o['id']}/cancel", headers=cust, json={"reason": "تغيرت الخطة"})
-    w = client.get("/api/v1/me/wallet", headers=cust).json()
-    assert (w["cash"], w["gift"]) == (800, 0)
+    assert _wallet(client, cust) == (800 - o["total"], 0)
     stats = client.get("/api/v1/admin/stats", headers=admin).json()["wallets"]
     assert stats["bonus_forfeited"] == 30
+
+
+def test_rejected_withdrawal_gives_everything_back(client):
+    admin = login(client, "0555555555", role="admin")
+    cust = login(client, "0551235003")
+    _topup(client, admin, cust, 1000, "TRX-4001")
+    client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 400})
+    assert _wallet(client, cust) == (600, 0)
+    client.post(f"/api/v1/admin/withdrawals/{_withdraws(client, admin)[0]['id']}", headers=admin, json={"confirm": False})
+    assert _wallet(client, cust) == (1000, 30)
+
+
+def _priced(client, price):
+    """A WR-1001 offer at an exact price, on a service it didn't offer before."""
+    ws = login(client, "0500000001", role="partner")
+    have = {o["service_def_id"] for o in client.get("/api/v1/partner/offers", headers=ws).json()}
+    sd = next(x["id"] for x in client.get("/api/v1/services").json() if x["id"] not in have)
+    assert client.post("/api/v1/partner/offers", headers=ws, json={"service_def_id": sd, "price": price}).status_code == 201
+    return next(o for o in client.get("/api/v1/partner/offers", headers=ws).json() if o["service_def_id"] == sd)["id"]
+
+
+def _order(client, who, car, price):
+    r = client.post("/api/v1/orders", headers=who, json={"offer_id": _priced(client, price), "car_id": car, "payment_method": "wallet"})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_cancel_loop_cannot_keep_the_gift(client):
+    """Top up 1000 (+30), book a 1000 order with the cash, spend the 30 gift on another order, cancel the first,
+    withdraw the 1000. The 30 of gift used without really spending the cash comes off the withdrawal."""
+    admin = login(client, "0555555555", role="admin")
+    cust = login(client, "0551235004")
+    car = _car(client, cust)
+    _topup(client, admin, cust, 1000, "TRX-5001")
+    big = _order(client, cust, car, 1000)
+    assert _wallet(client, cust) == (0, 30)
+    small = _order(client, cust, car, 30)
+    assert _wallet(client, cust) == (0, 0)  # cash first, the gift last
+    _deliver(client, small["id"])
+    client.post(f"/api/v1/orders/{big['id']}/cancel", headers=cust, json={"reason": "غيرت رايي"})
+    assert _wallet(client, cust) == (1000, 0)
+    assert client.get("/api/v1/me/wallet", headers=cust).json()["withdrawable"] == 970
+    assert client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 1000}).status_code == 422
+    r = client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 970}).json()
+    assert r["clawback"] == 30
+    assert _wallet(client, cust) == (0, 0)
+
+
+def test_honest_spending_keeps_its_gift(client):
+    """Spend half the cash on real orders and you keep half the gift's worth when withdrawing the rest."""
+    admin = login(client, "0555555555", role="admin")
+    cust = login(client, "0551235009")
+    car = _car(client, cust)
+    _topup(client, admin, cust, 1000, "TRX-9001")
+    o = _order(client, cust, car, 500)
+    _deliver(client, o["id"])
+    assert client.get("/api/v1/me/wallet", headers=cust).json()["withdrawable"] == 500  # gift unused: nothing taken
+    r = client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 500}).json()
+    assert r["clawback"] == 0 and r["gift_lost"] == 30
+
+
+def test_gift_refund_goes_back_as_gift_and_ends_after_withdrawal(client):
+    admin = login(client, "0555555555", role="admin")
+    cust = login(client, "0551235005")
+    car = _car(client, cust)
+    _topup(client, admin, cust, 500, "TRX-6001")  # 500 cash + 15 gift
+    x = _order(client, cust, car, 510)  # 500 cash + 10 gift
+    assert _wallet(client, cust) == (0, 5)
+    client.post(f"/api/v1/orders/{x['id']}/cancel", headers=cust, json={"reason": "تأجل"})
+    assert _wallet(client, cust) == (500, 15)  # gift back as gift, never as cash
+    x = _order(client, cust, car, 510)
+    _topup(client, admin, cust, 500, "TRX-6002")  # +500 cash, +15 gift
+    assert _wallet(client, cust) == (500, 20)
+    r = client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 500}).json()
+    assert r["clawback"] == 0 and r["gift_lost"] == 20
+    # the order is cancelled after the withdrawal ended the gift: the cash comes back, the gift doesn't
+    client.post(f"/api/v1/orders/{x['id']}/cancel", headers=cust, json={"reason": "تأجل"})
+    assert _wallet(client, cust) == (500, 0)
+
+
+def test_topup_needs_a_bank_reference_and_one_transfer_confirms_once(client):
+    admin = login(client, "0555555555", role="admin")
+    a = login(client, "0551235006")
+    b = login(client, "0551235007")
+    client.post("/api/v1/me/wallet/topup-request", headers=a, json={"amount": 1000})
+    t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
+    assert client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True}).status_code == 422
+    assert client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True, "bank_ref": "TRX-7001"}).status_code == 200
+    assert client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True, "bank_ref": "TRX-7002"}).status_code == 404
+    client.post("/api/v1/me/wallet/topup-request", headers=b, json={"amount": 1000})
+    t2 = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
+    assert client.post(f"/api/v1/admin/topups/{t2['id']}", headers=admin, json={"confirm": True, "bank_ref": "TRX-7001"}).status_code == 409
+
+
+def test_no_show_and_admin_cancel_refund_the_wallet(client):
+    admin = login(client, "0555555555", role="admin")
+    cust = login(client, "0551235008")
+    car = _car(client, cust)
+    _topup(client, admin, cust, 1000, "TRX-8001")
+    off = _ws_offer(client)
+    ws = login(client, "0500000001", role="partner")
+    o = client.post("/api/v1/orders", headers=cust, json={"offer_id": off["id"], "car_id": car, "payment_method": "wallet"}).json()
+    client.post(f"/api/v1/orders/{o['id']}/confirm", headers=ws)
+    assert client.post(f"/api/v1/orders/{o['id']}/no-show", headers=ws).status_code == 200
+    assert _wallet(client, cust) == (1000, 30)
+    o = client.post("/api/v1/orders", headers=cust, json={"offer_id": off["id"], "car_id": car, "payment_method": "wallet"}).json()
+    client.post(f"/api/v1/orders/{o['id']}/confirm", headers=ws)
+    client.post(f"/api/v1/orders/{o['id']}/cancel-request", headers=ws, json={"reason": "القطعة ما توفرت"})
+    r = next(x for x in client.get("/api/v1/admin/cancel-requests", headers=admin).json() if x["status"] == "pending")
+    client.post(f"/api/v1/admin/cancel-requests/{r['id']}", headers=admin, json={"approve": True})
+    assert _wallet(client, cust) == (1000, 30)

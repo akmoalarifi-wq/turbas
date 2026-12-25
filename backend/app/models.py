@@ -467,7 +467,7 @@ class WalletEntry(Base):
     owner_type: Mapped[str] = mapped_column(String(10), index=True)  # company | user
     owner_id: Mapped[int] = mapped_column(Integer, index=True)
     amount: Mapped[float] = mapped_column(Float)  # + top-up / bonus / refund, - spend
-    kind: Mapped[str] = mapped_column(String(10))  # topup | bonus | spend | refund | payment | withdraw | forfeit
+    kind: Mapped[str] = mapped_column(String(10))  # topup | bonus | spend | refund | payment | withdraw | forfeit | clawback
     # cash: what they paid in, can be withdrawn. gift: the top-up bonus from Terbas, only spent on orders, spent last,
     # and gone if they withdraw.
     bucket: Mapped[str] = mapped_column(String(5), default="cash", server_default="cash")
@@ -484,6 +484,9 @@ class WithdrawRequest(Base):
     owner_type: Mapped[str] = mapped_column(String(10), index=True)
     owner_id: Mapped[int] = mapped_column(Integer, index=True)
     amount: Mapped[float] = mapped_column(Float)
+    # held when asked, so the money can't be spent while the admin is sending it back
+    clawback: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")  # gift used beyond what spending earned
+    gift_forfeited: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     status: Mapped[str] = mapped_column(String(10), default="pending")  # pending | confirmed | rejected
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

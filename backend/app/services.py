@@ -370,6 +370,43 @@ def wallet_owner(db: Session, user_id: int) -> tuple[str, int]:
     return ("company", u.company_id) if u and u.company_id else ("user", user_id)
 
 
+def lock_wallet(db: Session, owner_type: str, owner_id: int) -> None:
+    """Row lock on the wallet's owner, so two orders or a withdrawal at the same moment can't both pass the balance check."""
+    from .models import Company
+    db.get(Company if owner_type == "company" else User, owner_id, with_for_update=True)
+
+
+def gift_owed(db: Session, owner_type: str, owner_id: int) -> tuple[float, float]:
+    """(gift used beyond what was earned, cash already taken back for it on earlier withdrawals).
+
+    The gift is earned as the topped-up cash is spent on orders that weren't cancelled: spend half the cash, earn half
+    the gift. Without this, someone could top up 1000 (+30 gift), book a 1000 order, spend the 30 elsewhere, cancel the
+    1000 order and withdraw it all, keeping 30 for free."""
+    from .models import WalletEntry
+    rows = db.scalars(select(WalletEntry).where(WalletEntry.owner_type == owner_type, WalletEntry.owner_id == owner_id)).all()
+    taken = -sum(e.amount for e in rows if e.kind == "clawback")
+    topped = sum(e.amount for e in rows if e.kind == "topup")
+    granted = sum(e.amount for e in rows if e.kind == "bonus")
+    if topped <= 0 or granted <= 0:
+        return 0.0, round(taken, 2)
+    order_ids = {e.order_id for e in rows if e.order_id}
+    live = set(db.scalars(select(Order.id).where(Order.id.in_(order_ids), Order.status != "cancelled"))) if order_ids else set()
+    cash_used = -sum(e.amount for e in rows if e.bucket == "cash" and e.kind in ("spend", "refund") and e.order_id in live)
+    gift_used = -sum(e.amount for e in rows if e.bucket == "gift" and e.kind in ("spend", "refund") and e.order_id in live)
+    earned = granted * min(1.0, max(cash_used, 0) / topped)
+    return round(max(0.0, gift_used - earned), 2), round(taken, 2)
+
+
+def gift_clawback_due(db: Session, owner_type: str, owner_id: int) -> float:
+    owed, taken = gift_owed(db, owner_type, owner_id)
+    return round(max(0.0, owed - taken), 2)
+
+
+def withdrawable(db: Session, owner_type: str, owner_id: int) -> float:
+    cash, _ = wallet_parts(db, owner_type, owner_id)
+    return round(max(0.0, cash - gift_clawback_due(db, owner_type, owner_id)), 2)
+
+
 def wallet_charge(db: Session, user_id: int, amount: float, order_id: int, note: str) -> None:
     """Take an order's cost from the wallet. Prepaid can't go below zero; a monthly company account can,
     down to its credit limit, and settles at month end."""
@@ -378,6 +415,7 @@ def wallet_charge(db: Session, user_id: int, amount: float, order_id: int, note:
     if amount <= 0:
         return
     otype, oid = wallet_owner(db, user_id)
+    lock_wallet(db, otype, oid)
     floor = 0.0
     if otype == "company":
         c = db.get(Company, oid)
@@ -398,13 +436,32 @@ def wallet_charge(db: Session, user_id: int, amount: float, order_id: int, note:
 
 def wallet_refund(db: Session, order: Order) -> None:
     from .models import WalletEntry
+    from .models import WithdrawRequest
     spent = db.scalars(select(WalletEntry).where(WalletEntry.order_id == order.id)).all()
-    for bucket in ("cash", "gift"):  # each part goes back where it came from
+    if not spent:
+        return
+    otype, oid = spent[0].owner_type, spent[0].owner_id
+    for bucket in ("cash", "gift"):  # each part goes back where it came from: gift to gift, never to cash
         mine = [e for e in spent if e.bucket == bucket]
         net = -sum(e.amount for e in mine)
-        if net > 0:
-            db.add(WalletEntry(owner_type=mine[0].owner_type, owner_id=mine[0].owner_id, amount=round(net, 2),
-                               kind="refund", bucket=bucket, order_id=order.id, note="إرجاع طلب ملغي"))
+        if net <= 0:
+            continue
+        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=round(net, 2), kind="refund", bucket=bucket,
+                           order_id=order.id, note="إرجاع طلب ملغي"))
+        # a withdrawal since this order ended the gift, so gift coming back now ends too
+        if bucket == "gift" and db.scalar(select(WithdrawRequest.id).where(
+                WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
+                WithdrawRequest.status.in_(("pending", "confirmed")),
+                WithdrawRequest.created_at >= min(e.created_at for e in mine)).limit(1)):
+            db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-round(net, 2), kind="forfeit", bucket="gift",
+                               order_id=order.id, note="الهدية انتهت مع السحب"))
+    db.flush()
+    # if an earlier withdrawal took back gift that this cancellation now un-spends, give that cash back
+    owed, taken = gift_owed(db, otype, oid)
+    if taken > 0:
+        over = round(taken - owed, 2)
+        if over > 0:
+            db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=over, kind="clawback", note="إرجاع خصم الهدية"))
 
 
 def company_spend(db: Session, company_id: int, since) -> float:
