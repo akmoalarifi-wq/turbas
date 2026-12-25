@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import get_settings
 from .db import Base, get_engine
-from .routers import admin, auth, catalog, me, orders, partner, payments
+from .routers import admin, auth, catalog, me, orders, partner, payments, support
 
 
 def create_app() -> FastAPI:
@@ -31,7 +31,7 @@ def create_app() -> FastAPI:
             resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         return resp
 
-    for r in (auth.router, catalog.router, me.router, orders.router, partner.router, admin.router, payments.router):
+    for r in (auth.router, catalog.router, me.router, orders.router, partner.router, admin.router, payments.router, support.router):
         app.include_router(r, prefix="/api/v1")
 
     static = Path(__file__).parent / "static"

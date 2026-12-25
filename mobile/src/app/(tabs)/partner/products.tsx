@@ -1,9 +1,9 @@
 import * as ImagePicker from "expo-image-picker";
 import { useEffect, useState } from "react";
 import { FlatList, Image, ScrollView, View } from "react-native";
-import { api, mediaUrl, sar, uploadImage } from "../../lib/api";
-import { useAuth } from "../../lib/auth";
-import { Button, Card, Chip, ErrorText, Input, T } from "../../components/ui";
+import { api, mediaUrl, sar, uploadImage } from "../../../lib/api";
+import { useAuth } from "../../../lib/auth";
+import { Button, Card, Chip, ErrorText, Input, T } from "../../../components/ui";
 
 type Product = { id: number; kind: string; name: string; brand: string; price: number; stock: number; active: boolean; image_url?: string | null };
 type Ref = { tire_brands: string[]; battery_brands: string[]; oil_brands: string[]; oil_viscosities: string[];

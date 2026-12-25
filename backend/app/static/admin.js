@@ -115,6 +115,11 @@ const tabs = {
       async (r) => { await openChat(r.order_id); if (r.status === "open" && confirm("أقفل البلاغ؟")) {
         await api(`/admin/reports/${r.id}/close`, { method: "POST" }); } }));
   },
+  async support() {
+    const rows = await api("/admin/support");
+    view().append(table(rows, [["who", "من"], ["last", "آخر رسالة"], [(r) => (r.waiting ? "ينتظر رد" : "تم الرد"), "الحالة"],
+      [(r) => r.at.slice(0, 16), "الوقت"]], (r) => openSupport(r.role, r.subject_id, r.who)));
+  },
   async warranty() {
     const rows = await api("/admin/warranty-reviews");
     view().append(table(rows, [["order_id", "الطلب"], ["partner_id", "الشريك"],
@@ -129,6 +134,17 @@ async function openChat(orderId) {
   if (!msgs.length) v.append(el("p", "ما فيه رسائل"));
   msgs.forEach((m) => v.append(el("div", `${m.from === "customer" ? "العميل" : m.from === "partner" ? "الشريك" : "الإدارة"}: ${m.body}`,
     { class: "msg " + m.from })));
+}
+
+async function openSupport(role, id, who) {
+  const msgs = await api(`/admin/support/${role}/${id}`);
+  const v = view();
+  v.append(el("h3", "الدعم الفني · " + who));
+  msgs.forEach((m) => v.append(el("div", `${m.from === "support" ? "الدعم" : who}: ${m.body}`, { class: "msg " + m.from })));
+  v.append(form([["body", "ردك"]], "أرسل الرد", async (d) => {
+    await api(`/admin/support/${role}/${id}`, { body: d });
+    await openSupport(role, id, who);
+  }));
 }
 
 $("send").addEventListener("click", async () => {

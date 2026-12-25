@@ -1,11 +1,28 @@
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import { api } from "../lib/api";
-import { useAuth } from "../lib/auth";
-import { C, Card, Chip, Loading, Screen, T, Title } from "../components/ui";
+import { api } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
+import { C, Card, Chip, Loading, Screen, T, Title } from "../../components/ui";
 
 type Home = { sections: { id: string; name: string; icon: string }[]; promotions: { id: number; title: string; body: string }[] };
+
+/** For people who don't know what's wrong: book a full check and describe what they notice. */
+export function DiagnosisCard() {
+  const go = async () => {
+    const s = await api<{ id: number; name: string }[]>("/services", { query: { q: "فحص شامل" } });
+    if (s[0]) router.push({ pathname: "/service/[id]", params: { id: s[0].id, name: s[0].name, diagnosis: "1" } });
+  };
+  return (
+    <Pressable onPress={go} style={({ pressed }) => ({ backgroundColor: C.brand, borderRadius: 14, padding: 16, marginTop: 10,
+      opacity: pressed ? 0.85 : 1 })}>
+      <Text style={{ color: "#fff", fontSize: 17, fontWeight: "700", textAlign: "right" }}>🔍 ما تعرف وش المشكلة؟</Text>
+      <Text style={{ color: "#DCEBF5", fontSize: 14, textAlign: "right", marginTop: 4 }}>
+        اطلب فحص وتشخيص، واكتب وش تحس فيه بالسيارة، والورشة تحدد العطل وتعطيك السعر قبل أي إصلاح.
+      </Text>
+    </Pressable>
+  );
+}
 
 export default function HomeScreen() {
   const { me, areaId, setAreaId } = useAuth();
@@ -25,7 +42,7 @@ export default function HomeScreen() {
       <ScrollView>
         <View style={{ flexDirection: "row-reverse", justifyContent: "space-between", alignItems: "center" }}>
           <Title>هلا {me?.name || ""}</Title>
-          <Pressable onPress={() => router.push("/account")}>
+          <Pressable onPress={() => router.navigate("/account")}>
             <Text style={{ color: C.brand }}>{me?.points ?? 0} نقطة · {me?.tier_name}</Text>
           </Pressable>
         </View>
@@ -42,6 +59,7 @@ export default function HomeScreen() {
             ))}
           </ScrollView>
         )}
+        <DiagnosisCard />
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", marginTop: 8 }}>
           {home.sections.map((s) => (
             <Pressable key={s.id} onPress={() => open(s.id)}
@@ -52,7 +70,6 @@ export default function HomeScreen() {
             </Pressable>
           ))}
         </View>
-        <Card onPress={() => router.push("/orders")}><T bold>طلباتي والمحادثات</T></Card>
       </ScrollView>
     </Screen>
   );

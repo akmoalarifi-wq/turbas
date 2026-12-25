@@ -10,7 +10,7 @@ const PAY = [["cash", "كاش", true], ["apple_pay", "Apple Pay", false], ["tama
 type Reward = { reward_id: number; service_def_id: number; service_name: string; points_cost: number; affordable: boolean };
 
 export default function NewOrder() {
-  const p = useLocalSearchParams<{ offer_id?: string; product_id?: string; title: string; price: string }>();
+  const p = useLocalSearchParams<{ offer_id?: string; product_id?: string; title: string; price: string; diagnosis?: string }>();
   const isProduct = !!p.product_id;
   const price = Number(p.price);
   const [carId, setCarId] = useState<number | null>(null);
@@ -18,6 +18,7 @@ export default function NewOrder() {
   const [delivery, setDelivery] = useState<string>("pickup");
   const [pay, setPay] = useState("cash");
   const [address, setAddress] = useState("");
+  const [note, setNote] = useState("");
   const [reward, setReward] = useState<Reward | null>(null);
   const [usePoints, setUsePoints] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -43,7 +44,7 @@ export default function NewOrder() {
       const o = await api<{ id: number }>("/orders", { body: {
         offer_id: p.offer_id ? Number(p.offer_id) : undefined, product_id: isProduct ? Number(p.product_id) : undefined,
         car_id: carId, quantity: qty, delivery_option: isProduct ? delivery : "pickup", payment_method: pay,
-        use_points: usePoints, delivery_address: isProduct && delivery !== "pickup" ? address : "" } });
+        use_points: usePoints, delivery_address: isProduct && delivery !== "pickup" ? address : "", note } });
       router.replace({ pathname: "/order/[id]", params: { id: o.id } });
     } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
   };
@@ -69,6 +70,13 @@ export default function NewOrder() {
             )}
           </>
         )}
+        {!isProduct && (
+          <>
+            <T bold>{p.diagnosis === "1" ? "وش تحس فيه بالسيارة؟" : "ملاحظة للورشة (اختياري)"}</T>
+            <Input placeholder="مثلاً: صوت طقطقة من قدام لما أدعس فرامل، أو لمبة المكينة شابة"
+              value={note} onChangeText={setNote} maxLength={500} multiline />
+          </>
+        )}
         {reward && (
           <Card>
             <T bold>استبدل نقاطك</T>
@@ -84,7 +92,7 @@ export default function NewOrder() {
         <Card><T bold>الإجمالي: {sar(total)}</T><T muted>اسم الورشة ورقمها ما يظهرون، والتواصل يكون بالمحادثة داخل التطبيق</T></Card>
         <ErrorText msg={err} />
         <Button title="أرسل الطلب" onPress={submit} busy={busy}
-          disabled={!carId || (isProduct && delivery !== "pickup" && address.trim().length < 5)} />
+          disabled={!carId || (isProduct && delivery !== "pickup" && address.trim().length < 5) || (p.diagnosis === "1" && note.trim().length < 3)} />
       </ScrollView>
     </Screen>
   );

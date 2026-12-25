@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { FlatList, View } from "react-native";
-import { api } from "../../lib/api";
-import { Button, Card, Chip, ErrorText, Input, T } from "../../components/ui";
+import { api } from "../../../lib/api";
+import { Button, Card, Chip, ErrorText, Input, T } from "../../../components/ui";
 
 type Cat = { id: number; name: string; icon: string };
 type Row = { service_def_id: number; name: string; price: number | null };

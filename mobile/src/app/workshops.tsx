@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { FlatList, View } from "react-native";
 import { api } from "../lib/api";
 import { Card, Chip, Input, Screen, T } from "../components/ui";
+import { DiagnosisCard } from "./(tabs)/home";
 
 type Cat = { id: number; name: string; icon: string };
 type Svc = { id: number; name: string; description: string };
@@ -32,7 +33,7 @@ export default function Workshops() {
         {roots.map((c) => <Chip key={c.id} label={`${c.icon} ${c.name}`} on={root === c.id} onPress={() => { setQ(""); setRoot(c.id); }} />)}
       </View>
       <FlatList data={svcs} keyExtractor={(s) => String(s.id)}
-        ListEmptyComponent={<T muted>اختر قسم أو ابحث عن خدمة</T>}
+        ListEmptyComponent={<><T muted>اختر قسم أو ابحث عن خدمة</T><DiagnosisCard /></>}
         renderItem={({ item }) => (
           <Card onPress={() => router.push({ pathname: "/service/[id]", params: { id: item.id, name: item.name } })}>
             <T bold>{item.name}</T><T muted>{item.description}</T>

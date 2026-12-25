@@ -12,7 +12,7 @@ from ..models import (
     AuthSession, Car, Order, PointsEntry, Reward, ServiceDef, User, VehicleGeneration, VehicleModel, utcnow,
 )
 from ..security import Principal, require_customer
-from ..services import annual_spend, points_balance, tier_for
+from ..services import annual_spend, car_summary, points_balance, tier_for
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -55,14 +55,14 @@ def update_me(body: ProfileIn, p: Principal = Depends(require_customer), db: Ses
     return {"ok": True}
 
 
-def _car_out(c: Car) -> dict:
-    return {"id": c.id, "brand_id": c.brand_id, "model_id": c.model_id, "generation_id": c.generation_id,
+def _car_out(c: Car, db: Session | None = None) -> dict:
+    return {"label": car_summary(db, c) if db else "", "id": c.id, "brand_id": c.brand_id, "model_id": c.model_id, "generation_id": c.generation_id,
             "year": c.year, "cylinders": c.cylinders, "fuel": c.fuel, "color": c.color, "is_default": c.is_default}
 
 
 @router.get("/cars")
 def my_cars(p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
-    return [_car_out(c) for c in db.scalars(select(Car).where(Car.user_id == p.id)
+    return [_car_out(c, db) for c in db.scalars(select(Car).where(Car.user_id == p.id)
                                             .order_by(Car.is_default.desc(), Car.id))]
 
 
@@ -81,7 +81,7 @@ def add_car(body: CarIn, p: Principal = Depends(require_customer), db: Session =
     car = Car(user_id=p.id, **body.model_dump(exclude={"is_default"}), is_default=body.is_default or first)
     db.add(car)
     db.commit()
-    return _car_out(car)
+    return _car_out(car, db)
 
 
 @router.delete("/cars/{car_id}")

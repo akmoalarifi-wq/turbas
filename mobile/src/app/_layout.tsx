@@ -1,6 +1,6 @@
-import { Stack } from "expo-router";
+import { router, Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { I18nManager } from "react-native";
+import { I18nManager, Pressable, Text } from "react-native";
 import { AuthProvider } from "../lib/auth";
 import { C } from "../components/ui";
 
@@ -9,25 +9,34 @@ import { C } from "../components/ui";
 I18nManager.allowRTL(false);
 I18nManager.forceRTL(false);
 
+/** Arabic back button on the right, as text so it always shows (also in the browser demo). */
+function Back() {
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel="رجوع" hitSlop={12}
+      onPress={() => (router.canGoBack() ? router.back() : router.replace("/"))}>
+      <Text style={{ color: C.brand, fontSize: 17 }}>رجوع ›</Text>
+    </Pressable>
+  );
+}
+
 export default function RootLayout() {
   return (
     <AuthProvider>
       <StatusBar style="dark" />
-      <Stack screenOptions={{ headerTintColor: C.brand, headerTitleAlign: "center", contentStyle: { backgroundColor: C.bg } }}>
+      <Stack screenOptions={{ headerTintColor: C.brand, headerTitleAlign: "center", contentStyle: { backgroundColor: C.bg },
+        headerBackVisible: false, headerRight: () => <Back /> }}>
         <Stack.Screen name="index" options={{ headerShown: false }} />
-        <Stack.Screen name="login" options={{ title: "تسجيل الدخول", headerBackVisible: false }} />
+        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        <Stack.Screen name="login" options={{ title: "تسجيل الدخول", headerRight: () => null }} />
         <Stack.Screen name="car-setup" options={{ title: "بيانات سيارتك" }} />
-        <Stack.Screen name="home" options={{ title: "ترباس", headerBackVisible: false }} />
         <Stack.Screen name="workshops" options={{ title: "الورش" }} />
         <Stack.Screen name="service/[id]" options={{ title: "الأسعار" }} />
         <Stack.Screen name="products/[kind]" options={{ title: "المنتجات" }} />
         <Stack.Screen name="order/new" options={{ title: "تأكيد الطلب" }} />
         <Stack.Screen name="order/[id]" options={{ title: "الطلب" }} />
-        <Stack.Screen name="orders" options={{ title: "طلباتي" }} />
-        <Stack.Screen name="account" options={{ title: "حسابي" }} />
-        <Stack.Screen name="partner/index" options={{ title: "لوحة الشريك", headerBackVisible: false }} />
-        <Stack.Screen name="partner/offers" options={{ title: "أسعار خدماتي" }} />
-        <Stack.Screen name="partner/products" options={{ title: "منتجاتي" }} />
+        <Stack.Screen name="chat/[id]" options={{ title: "المحادثة" }} />
+        <Stack.Screen name="support" options={{ title: "الدعم الفني" }} />
+        <Stack.Screen name="+not-found" options={{ headerShown: false }} />
       </Stack>
     </AuthProvider>
   );

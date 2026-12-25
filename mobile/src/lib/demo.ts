@@ -83,7 +83,8 @@ const byId = (t: string, id: number) => db[t].find((r: Any) => r.id === Number(i
       product_id: null, title: byId("services", off.service_def_id).name, quantity: 1, delivery_option: "pickup", delivery_address: "",
       payment_method: "cash", payment_status: "unpaid", status, labor_price: off.price, parts_price: 0, delivery_fee: 0,
       points_discount: 0, total: off.price, commission_rate: S.commission_workshop, warranty_days: off.warranty_days,
-      appointment_at: null, delivered_at: null, created_at: now(), cancel_reason: "", points_awarded: false };
+      appointment_at: null, delivered_at: null, created_at: now(), cancel_reason: "", points_awarded: false,
+      customer_note: status === "pending_confirm" ? "فيه صوت صفير لما أدعس فرامل" : "" };
     db.orders.push(o);
     msgs.forEach((body, i) => db.messages.push({ id: newId("messages"), order_id: o.id, sender_role: i % 2 ? "partner" : "customer", body, created_at: now() }));
   };
@@ -149,7 +150,7 @@ function orderView(o: Any, role: string) {
     labor_price: o.labor_price, parts_price: o.parts_price, quantity: o.quantity, delivery_option: o.delivery_option,
     delivery_fee: o.delivery_fee, points_discount: o.points_discount, total: o.total, warranty_days: o.warranty_days,
     car: o.car_summary, appointment_at: o.appointment_at, delivered_at: o.delivered_at, created_at: o.created_at,
-    cancel_reason: o.cancel_reason,
+    cancel_reason: o.cancel_reason, note: o.customer_note ?? "",
     addons: db.addons.filter((a: Any) => a.order_id === o.id).map(({ id, kind, title, price, reason, status }: Any) => ({ id, kind, title, price, reason, status })),
   };
   const p = byId("partners", o.partner_id);
@@ -253,8 +254,10 @@ on("GET", "/vehicles/generations", ({ q }) => db.generations.filter((g: Any) => 
   .sort((a: Any, b: Any) => a.year_from - b.year_from).map((g: Any) => ({ id: g.id, year_from: g.year_from, year_to: g.year_to, label: `${g.year_from}-${g.year_to}` })));
 
 // me
-const carOut = ({ id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default }: Any) =>
-  ({ id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default });
+const carOut = (c: Any) => {
+  const { id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default } = c;
+  return { label: carSummary(c), id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default };
+};
 on("GET", "/me", () => {
   const uid = needCustomer(), u = byId("users", uid), spend = annualSpend(uid);
   return { id: u.id, name: u.name, phone: u.phone, points: pointsBalance(uid), annual_spend: spend, ...tierFor(spend),
@@ -329,7 +332,8 @@ on("POST", "/orders", ({ b }) => {
     payment_method: b.payment_method ?? "cash", appointment_at: b.appointment_at ?? null, labor_price: 0, parts_price: 0, delivery_fee: 0,
     points_discount: 0, warranty_days: 0, status: "pending_confirm", payment_status: "unpaid", delivered_at: null, created_at: now(),
     cancel_reason: "", points_awarded: false, offer_id: null, product_id: null,
-    delivery_address: opt !== "pickup" ? maskContacts(String(b.delivery_address).trim()) : "" };
+    delivery_address: opt !== "pickup" ? maskContacts(String(b.delivery_address).trim()) : "",
+    customer_note: maskContacts(String(b.note ?? "").trim()).slice(0, 500) };
   let redemption: Any | null = null;
   let partner: Any;
   if (b.offer_id) {
@@ -368,6 +372,18 @@ on("GET", "/orders", () => {
   if (!who) fail(401, "سجّل دخولك");
   return db.orders.filter((o: Any) => (who!.role === "customer" ? o.user_id : o.partner_id) === who!.id)
     .sort((a: Any, b: Any) => b.id - a.id).map((o: Any) => orderView(o, who!.role));
+});
+on("GET", "/orders/conversations", () => {
+  if (!who) fail(401, "سجّل دخولك");
+  const rows = db.orders.filter((o: Any) => (who!.role === "customer" ? o.user_id : o.partner_id) === who!.id).map((o: Any) => {
+    const ms = db.messages.filter((m: Any) => m.order_id === o.id);
+    const last = ms[ms.length - 1];
+    const u = byId("users", o.user_id);
+    return { order_id: o.id, title: o.title, status: o.status,
+      with: who!.role === "customer" ? byId("partners", o.partner_id).code : (u?.name ? u.name.split(" ")[0] : "عميل"),
+      last_message: last?.body ?? "", last_from: last?.sender_role ?? null, last_at: last?.created_at ?? o.created_at, has_messages: !!last };
+  });
+  return rows.sort((a: Any, b: Any) => Number(b.has_messages) - Number(a.has_messages) || b.last_at.localeCompare(a.last_at) || b.order_id - a.order_id);
 });
 on("GET", "/orders/:id", ({ p }) => orderView(loadOrder(Number(p[0])), who!.role));
 const steps: Record<string, [string[], string]> = {
@@ -454,6 +470,26 @@ on("POST", "/orders/:id/addons/:aid/:decision", ({ p }) => {
 });
 on("POST", "/orders/:id/pay", () => fail(409, "الدفع الإلكتروني غير مفعل في نسخة التجربة"));
 on("POST", "/push-token", () => ({ ok: true }));
+
+// support: in the demo the team answers once so the conversation shows how it works
+db.support = [];
+on("GET", "/support", () => {
+  if (!who) fail(401, "سجّل دخولك");
+  return { welcome: "هلا فيك بالدعم الفني لترباس. اكتب مشكلتك أو سؤالك ونرد عليك بأقرب وقت.",
+    messages: db.support.filter((m: Any) => m.role === who!.role && m.subject_id === who!.id).map(({ id, from, body, at }: Any) => ({ id, from, body, at })) };
+});
+on("POST", "/support", ({ b }) => {
+  if (!who) fail(401, "سجّل دخولك");
+  const body = String(b.body ?? "").trim();
+  if (!body) fail(422, "اكتب رسالتك");
+  const mine = db.support.filter((m: Any) => m.role === who!.role && m.subject_id === who!.id);
+  const m = { id: newId("support"), role: who!.role, subject_id: who!.id, from: "me", body, at: now() };
+  db.support.push(m);
+  if (!mine.some((x: Any) => x.from === "support"))
+    db.support.push({ id: newId("support"), role: who!.role, subject_id: who!.id, from: "support", at: now(),
+      body: "وصلتنا رسالتك، وفريق ترباس بيراجعها ويرد عليك هنا. (هذا رد تجريبي)" });
+  return { id: m.id, from: "me", body, at: m.at };
+});
 
 // partner
 const me = () => byId("partners", needPartner());

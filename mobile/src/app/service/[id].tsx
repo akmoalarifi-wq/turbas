@@ -12,7 +12,7 @@ type Offer = { id: number; service_name: string; price: number; duration_days: n
 const SORTS = [["price_asc", "الأرخص"], ["price_desc", "الأغلى"], ["rating_desc", "الأعلى تقييم"], ["rating_asc", "الأقل تقييم"]];
 
 export default function ServiceOffers() {
-  const { id, name } = useLocalSearchParams<{ id: string; name: string }>();
+  const { id, name, diagnosis } = useLocalSearchParams<{ id: string; name: string; diagnosis?: string }>();
   const { areaId } = useAuth();
   const [sort, setSort] = useState("price_asc");
   const [mine, setMine] = useState(true);
@@ -35,12 +35,13 @@ export default function ServiceOffers() {
         {SORTS.map(([k, v]) => <Chip key={k} label={v} on={sort === k} onPress={() => setSort(k)} />)}
         <Chip label="المناسب لسيارتي" on={mine} onPress={() => setMine(!mine)} />
       </View>
+      {diagnosis === "1" && <Card><T>اختر ورشة للفحص، وبالخطوة الجاية اكتب وش تحس فيه بالسيارة. بعد الفحص الورشة تعطيك العطل وسعر الإصلاح، وتقدر توافق أو ترفض.</T></Card>}
       <ErrorText msg={err} />
       {!offers ? <Loading /> : (
         <FlatList data={offers} keyExtractor={(o) => String(o.id)}
           ListEmptyComponent={<T muted>ما فيه أسعار لهالخدمة بهالمنطقة للحين</T>}
           renderItem={({ item: o }) => (
-            <Card onPress={() => router.push({ pathname: "/order/new", params: { offer_id: o.id, title: o.service_name, price: o.price } })}>
+            <Card onPress={() => router.push({ pathname: "/order/new", params: { offer_id: o.id, title: o.service_name, price: o.price, diagnosis: diagnosis ?? "" } })}>
               <View style={{ flexDirection: "row-reverse", justifyContent: "space-between" }}>
                 <T bold>{sar(o.price)}</T>
                 <T muted>{o.duration_days} يوم · ضمان {o.warranty_days} يوم</T>

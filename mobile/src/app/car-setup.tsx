@@ -38,7 +38,7 @@ export default function CarSetup() {
       await api("/me/cars", { body: { brand_id: brand, model_id: model, generation_id: gen?.id ?? null,
         year: Number(year), cylinders: cyl, fuel, color, is_default: true } });
       await refresh();
-      router.replace("/home");
+      if (router.canGoBack()) router.back(); else router.replace("/home");
     } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
   };
 

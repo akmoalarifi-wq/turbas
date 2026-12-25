@@ -1,8 +1,8 @@
 import { router, useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 import { FlatList } from "react-native";
-import { api, sar, STATUS } from "../lib/api";
-import { Card, Loading, Screen, T } from "../components/ui";
+import { api, sar, STATUS } from "../../lib/api";
+import { Card, Loading, Screen, T } from "../../components/ui";
 
 type Row = { id: number; title: string; status: string; total: number; created_at: string };
 

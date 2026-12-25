@@ -33,6 +33,7 @@ class OrderIn(BaseModel):
     use_points: bool = False
     appointment_at: datetime | None = None
     delivery_address: str = Field(default="", max_length=300)
+    note: str = Field(default="", max_length=500)  # what the customer sees or hears, e.g. "صوت طقطقة من الأمام"
 
     @model_validator(mode="after")
     def _one_item(self):
@@ -64,7 +65,7 @@ def _view(db: Session, o: Order, role: str) -> dict:
         "points_discount": o.points_discount, "total": o.total, "warranty_days": o.warranty_days,
         "car": o.car_summary, "appointment_at": o.appointment_at and o.appointment_at.isoformat(),
         "delivered_at": o.delivered_at and o.delivered_at.isoformat(), "created_at": o.created_at.isoformat(),
-        "cancel_reason": o.cancel_reason,
+        "cancel_reason": o.cancel_reason, "note": o.customer_note,
     }
     d["addons"] = [{"id": a.id, "kind": a.kind, "title": a.title, "price": a.price, "reason": a.reason,
                     "status": a.status} for a in db.scalars(select(OrderAddon).where(OrderAddon.order_id == o.id)
@@ -127,7 +128,8 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
               delivery_option=body.delivery_option, payment_method=body.payment_method,
               appointment_at=body.appointment_at, labor_price=0.0, parts_price=0.0, delivery_fee=0.0,
               points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid",
-              delivery_address=mask_contacts(body.delivery_address.strip()) if body.delivery_option != "pickup" else "")
+              delivery_address=mask_contacts(body.delivery_address.strip()) if body.delivery_option != "pickup" else "",
+              customer_note=mask_contacts(body.note.strip()))
     redemption = None
     if body.offer_id:
         off = db.get(Offer, body.offer_id)
@@ -180,6 +182,26 @@ def list_orders(p: Principal = Depends(current_principal), db: Session = Depends
     elif p.role == "partner":
         q = q.where(Order.partner_id == p.id)
     return [_view(db, o, p.role) for o in db.scalars(q)]
+
+
+@router.get("/conversations")
+def conversations(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    """One row per order for the chats tab: who it's with and the last message, newest first."""
+    q = select(Order).order_by(Order.id.desc()).limit(100)
+    q = q.where(Order.user_id == p.id) if p.role == "customer" else q.where(Order.partner_id == p.id)
+    rows = []
+    for o in db.scalars(q):
+        last = db.scalar(select(Message).where(Message.order_id == o.id).order_by(Message.id.desc()).limit(1))
+        if p.role == "customer":
+            with_ = db.get(Partner, o.partner_id).code
+        else:
+            u = db.get(User, o.user_id)
+            with_ = u.name.split()[0] if u and u.name else "عميل"
+        rows.append({"order_id": o.id, "title": o.title, "status": o.status, "with": with_,
+                     "last_message": last.body if last else "", "last_from": last.sender_role if last else None,
+                     "last_at": (last.created_at if last else o.created_at).isoformat(), "has_messages": last is not None})
+    rows.sort(key=lambda r: (r["has_messages"], r["last_at"]), reverse=True)
+    return rows
 
 
 @router.get("/{order_id}")

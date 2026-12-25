@@ -207,6 +207,7 @@ class Order(Base):
     delivery_option: Mapped[str] = mapped_column(String(16), default="pickup")
     delivery_fee: Mapped[float] = mapped_column(Float, default=0)
     delivery_address: Mapped[str] = mapped_column(String(300), default="")  # shown to the partner after it confirms
+    customer_note: Mapped[str] = mapped_column(String(500), default="")  # the customer's own words about the problem
     points_discount: Mapped[float] = mapped_column(Float, default=0)  # labor covered by points
     total: Mapped[float] = mapped_column(Float, default=0)  # what the customer pays
     commission_rate: Mapped[float] = mapped_column(Float, default=0)
@@ -353,3 +354,14 @@ class OrderAddon(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     __table_args__ = (CheckConstraint("price > 0", name="addon_price_pos"),)
+
+
+class SupportMessage(Base):
+    """Technical support chat between a customer or partner and the Terbas team."""
+    __tablename__ = "support_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    role: Mapped[str] = mapped_column(String(10), index=True)  # customer | partner
+    subject_id: Mapped[int] = mapped_column(Integer, index=True)
+    from_admin: Mapped[bool] = mapped_column(Boolean, default=False)
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
