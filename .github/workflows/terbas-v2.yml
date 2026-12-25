@@ -1,7 +1,7 @@
 name: terbas-v2 checks
 on:
   push:
-    branches: [terbas-v2]
+    branches: [terbas-v2, review-2026-12-25]
   pull_request:
     paths: ["backend/**", "mobile/**"]
 permissions:
