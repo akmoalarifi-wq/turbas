@@ -3,11 +3,11 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..models import Offer, Order, Partner, Product, Redemption, ServiceDef
+from ..models import Category, Offer, Order, Partner, Product, Redemption, ServiceDef
 from ..security import Principal, require_partner
 from ..services import partner_ratings
 from ..storage import MAX_BYTES, get_storage, sniff
@@ -133,6 +133,14 @@ def _own_product(db: Session, p: Principal, product_id: int) -> Product:
     return x
 
 
+@router.get("/products/{product_id}")
+def get_product(product_id: int, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    x = _own_product(db, p, product_id)
+    out = {c.name: getattr(x, c.name) for c in Product.__table__.columns if c.name not in ("partner_id", "image_key")}
+    out["image_url"] = get_storage().url(x.image_key) if x.image_key else None
+    return out
+
+
 @router.put("/products/{product_id}")
 def edit_product(product_id: int, body: ProductIn, p: Principal = Depends(require_partner),
                  db: Session = Depends(get_db)):
@@ -181,3 +189,99 @@ async def upload_image(product_id: int, file: UploadFile, p: Principal = Depends
     x.image_key = st.put(data, ext)
     db.commit()
     return {"image_url": st.url(x.image_key)}
+
+
+# ---------- fast data entry ----------
+class BulkPriceRow(BaseModel):
+    service_def_id: int
+    price: float | None = Field(default=None, ge=0, le=100_000)  # None = stop offering this service
+
+
+class BulkPricesIn(BaseModel):
+    rows: list[BulkPriceRow] = Field(max_length=150)
+    duration_days: float = Field(default=1, gt=0, le=90)
+    warranty_days: int = Field(default=30, ge=0, le=1825)
+
+
+@router.get("/price-board")
+def price_board(category_id: int, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """Every service in a category (and its sub-categories) with my current general price, to fill in one screen."""
+    if _me(db, p).kind != "workshop":
+        raise HTTPException(403, "الخدمات للورش فقط")
+    cats = select(Category.id).where(or_(Category.id == category_id, Category.parent_id == category_id))
+    svcs = db.scalars(select(ServiceDef).where(ServiceDef.category_id.in_(cats)).order_by(ServiceDef.id)).all()
+    mine = {o.service_def_id: o for o in db.scalars(select(Offer).where(
+        Offer.partner_id == p.id, Offer.fits_brand_id.is_(None), Offer.active.is_(True)))}
+    return [{"service_def_id": sd.id, "name": sd.name, "price": mine[sd.id].price if sd.id in mine else None,
+             "duration_days": mine[sd.id].duration_days if sd.id in mine else None,
+             "warranty_days": mine[sd.id].warranty_days if sd.id in mine else None} for sd in svcs]
+
+
+@router.post("/offers/bulk")
+def bulk_prices(body: BulkPricesIn, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """Save many prices at once. A row with no price stops that service. Only the general (all-cars) offer is touched."""
+    if _me(db, p).kind != "workshop":
+        raise HTTPException(403, "الخدمات للورش فقط")
+    ids = {r.service_def_id for r in body.rows}
+    if len(ids) != len(body.rows):
+        raise HTTPException(422, "خدمة مكررة")
+    known = set(db.scalars(select(ServiceDef.id).where(ServiceDef.id.in_(ids))))
+    if known != ids:
+        raise HTTPException(422, "خدمة غير موجودة")
+    existing = {o.service_def_id: o for o in db.scalars(select(Offer).where(
+        Offer.partner_id == p.id, Offer.fits_brand_id.is_(None), Offer.service_def_id.in_(ids)))}
+    saved = stopped = 0
+    for r in body.rows:
+        o = existing.get(r.service_def_id)
+        if r.price is None:
+            if o and o.active:
+                o.active = False
+                stopped += 1
+            continue
+        if o is None:
+            o = Offer(partner_id=p.id, service_def_id=r.service_def_id)
+            db.add(o)
+        o.price, o.duration_days, o.warranty_days, o.active = r.price, body.duration_days, body.warranty_days, True
+        saved += 1
+    db.commit()
+    return {"saved": saved, "stopped": stopped}
+
+
+class ProductPatch(BaseModel):
+    id: int
+    price: float | None = Field(default=None, ge=0, le=100_000)
+    stock: int | None = Field(default=None, ge=0, le=100_000)
+    active: bool | None = None
+
+
+class BulkProductsIn(BaseModel):
+    rows: list[ProductPatch] = Field(max_length=300)
+
+
+@router.patch("/products/bulk")
+def bulk_products(body: BulkProductsIn, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """Update price/stock/active of many own products at once."""
+    ids = [r.id for r in body.rows]
+    mine = {x.id: x for x in db.scalars(select(Product).where(Product.id.in_(ids), Product.partner_id == p.id))}
+    if len(mine) != len(set(ids)):
+        raise HTTPException(404, "منتج غير موجود")
+    for r in body.rows:
+        x = mine[r.id]
+        for k in ("price", "stock", "active"):
+            v = getattr(r, k)
+            if v is not None:
+                setattr(x, k, v)
+    db.commit()
+    return {"updated": len(body.rows)}
+
+
+@router.post("/products/{product_id}/duplicate", status_code=201)
+def duplicate_product(product_id: int, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """Copy a product (e.g. same tire in another size) to edit instead of typing it again. Photo isn't copied."""
+    x = _own_product(db, p, product_id)
+    cols = {c.name: getattr(x, c.name) for c in Product.__table__.columns if c.name not in ("id", "image_key")}
+    cols["stock"] = 0
+    y = Product(**cols)
+    db.add(y)
+    db.commit()
+    return {"id": y.id}

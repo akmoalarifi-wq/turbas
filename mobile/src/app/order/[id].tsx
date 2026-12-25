@@ -139,6 +139,7 @@ export default function OrderScreen() {
           })} />
         </View>
       ) : <Button kind="ghost" title="بلّغ عن إساءة" onPress={() => setReporting(true)} />}
+      {o.status !== "cancelled" && <T muted>المحادثة تحت إشراف ترباس للجودة والسلامة، وأرقام الجوال والروابط تنخفي تلقائيًا.</T>}
       {o.status !== "cancelled" && (
         <View style={{ flexDirection: "row-reverse", alignItems: "center" }}>
           <Input style={{ flex: 1 }} placeholder="اكتب رسالة" value={text} onChangeText={setText} maxLength={1000} />

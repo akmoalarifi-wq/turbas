@@ -1,15 +1,45 @@
 {
-  "cli": { "version": ">= 16.0.0", "appVersionSource": "remote" },
+  "cli": {
+    "version": ">= 16.0.0",
+    "appVersionSource": "remote"
+  },
   "build": {
-    "development": { "developmentClient": true, "distribution": "internal" },
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal"
+    },
     "preview": {
       "distribution": "internal",
-      "env": { "EXPO_PUBLIC_API_URL": "https://REPLACE-WITH-STAGING-API" }
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://REPLACE-WITH-STAGING-API",
+        "APP_VARIANT": "customer"
+      }
     },
     "production": {
       "autoIncrement": true,
-      "env": { "EXPO_PUBLIC_API_URL": "https://REPLACE-WITH-PRODUCTION-API" }
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://REPLACE-WITH-PRODUCTION-API",
+        "APP_VARIANT": "customer"
+      }
+    },
+    "partner-preview": {
+      "extends": "preview",
+      "env": {
+        "APP_VARIANT": "partner",
+        "EXPO_PUBLIC_API_URL": "https://REPLACE-WITH-STAGING-API"
+      }
+    },
+    "partner-production": {
+      "extends": "production",
+      "autoIncrement": true,
+      "env": {
+        "APP_VARIANT": "partner",
+        "EXPO_PUBLIC_API_URL": "https://REPLACE-WITH-PRODUCTION-API"
+      }
     }
   },
-  "submit": { "production": {} }
+  "submit": {
+    "production": {},
+    "partner-production": {}
+  }
 }
