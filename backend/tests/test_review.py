@@ -224,6 +224,17 @@ def test_joining_a_company_needs_the_persons_yes(client):
     assert client.post(f"{V}/company/members", headers=mgr, json={"phone": "0559990001", "role": "member"}).status_code == 409
 
 
+def test_company_money_is_for_company_cars(client):
+    admin, mgr, driver = _setup_company(client, billing="monthly", credit_limit=5000)
+    me = login(client, "0551300012")
+    own = _car(client, me)
+    client.post(f"{V}/company/members", headers=mgr, json={"phone": "0551300012"})
+    client.post(f"{V}/me/company-invite/accept", headers=me)
+    offer = _priced(client, 100)
+    assert client.post(f"{V}/orders", headers=me, json={"offer_id": offer, "car_id": own}).status_code == 422
+    assert client.post(f"{V}/orders", headers=me, json={"offer_id": offer, "car_id": _car(client, mgr)}).status_code == 201
+
+
 def test_former_driver_loses_the_companys_orders(client):
     admin, mgr, driver = _setup_company(client, billing="monthly", credit_limit=5000)
     car = _car(client, mgr)

@@ -12,11 +12,12 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import (
-    Area, CancelRequest, Company, Message, Order, Partner, Promotion, RateSetting, Report, Reward, ServiceDef, TopupRequest, User, WalletEntry, WarrantyReview, WithdrawRequest, utcnow,
+    Area, CancelRequest, Company, Message, Order, Partner, Promotion, RateSetting, Report, Reward, ServiceDef, TopupRequest,
+    User, WalletEntry, WarrantyReview, WithdrawRequest, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
 from ..services import (
-    LOCK, RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, undo_order,
+    LOCK, RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, lock_wallet, loyalty_fund, rates, topup_bonus_rate, undo_order,
     wallet_balance,
 )
 
@@ -247,7 +248,10 @@ class WithdrawDecisionIn(BaseModel):
 @router.post("/withdrawals/{wid}")
 def decide_withdrawal(wid: int, body: WithdrawDecisionIn, db: Session = Depends(get_db)):
     """Confirm after sending the money back to the account it came from. The gift balance disappears."""
-    w = db.scalar(select(WithdrawRequest).where(WithdrawRequest.id == wid).with_for_update())
+    w = db.get(WithdrawRequest, wid)
+    if w:
+        lock_wallet(db, w.owner_type, w.owner_id)  # an order being cancelled right now may add to what comes back
+        db.refresh(w)
     if not w or w.status != "pending":
         raise HTTPException(404, "ما فيه طلب ينتظر")
     # the money was already held when they asked; rejecting gives it all back, gift included

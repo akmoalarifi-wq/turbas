@@ -326,7 +326,8 @@ def delete_account(p: Principal = Depends(require_customer), db: Session = Depen
         raise HTTPException(409, f"عندك {withdrawable(db, 'user', p.id)} ريال كاش بمحفظتك. اسحبها أول وبعدها احذف الحساب")
     # what stays for accounting has no address or words of theirs in it
     db.execute(update(Order).where(Order.user_id == p.id).values(delivery_address="", tow_address="", customer_note=""))
-    db.execute(update(Order).where(Order.user_id == p.id, Order.company_id.is_(None)).values(car_id=None))
+    own_cars = select(Car.id).where(Car.user_id == p.id, Car.company_id.is_(None))
+    db.execute(update(Order).where(Order.car_id.in_(own_cars)).values(car_id=None).execution_options(synchronize_session=False))
     db.execute(delete(PushToken).where(PushToken.role == "customer", PushToken.subject_id == p.id))
     db.execute(delete(SupportMessage).where(SupportMessage.role == "customer", SupportMessage.subject_id == p.id))
     db.execute(delete(Car).where(Car.user_id == p.id, Car.company_id.is_(None)))

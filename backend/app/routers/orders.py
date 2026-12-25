@@ -216,6 +216,8 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         body.payment_method = "company"
     elif body.payment_method == "company":
         raise HTTPException(422, "الدفع بحساب الشركة لموظفي الشركات")
+    if company and car.company_id != company.id:
+        raise HTTPException(422, "حساب الشركة لسيارات الشركة بس")
     if company:
         lock_wallet(db, "company", company.id)  # before the product's lock, same order everywhere
     if body.auto_pick and not body.offer_id and not body.product_id:

@@ -85,7 +85,7 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
 }
 
 // the server's times are UTC (with or without a Z); people read them in their own time
-const local = (iso: string) => new Date(/(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : iso + "Z");
+const local = (iso: string) => new Date((/(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : iso + "Z").replace(/(\.\d{3})\d+/, "$1"));
 const two = (n: number) => String(n).padStart(2, "0");
 export const localTime = (iso: string) => { const d = local(iso); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
 export const localDate = (iso: string) => { const d = local(iso); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`; };

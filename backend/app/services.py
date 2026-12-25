@@ -500,7 +500,7 @@ def wallet_refund(db: Session, order: Order) -> None:
             WithdrawRequest.status.in_(("pending", "confirmed")),
             WithdrawRequest.created_at >= min(e.created_at for e in mine))).all()
         if since:
-            waiting = next((w for w in since if w.status == "pending"), None)
+            waiting = since[0] if all(w.status == "pending" for w in since) else None  # one can wait at a time
             if waiting:  # if that withdrawal is turned down, this gift comes back with the rest
                 waiting.gift_forfeited = round(waiting.gift_forfeited + net, 2)
             db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-round(net, 2), kind="forfeit", bucket="gift",
