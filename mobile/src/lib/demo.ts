@@ -15,7 +15,7 @@ const S = {
   commission_workshop: 0.15, commission_parts_commercial: 0.1, commission_genuine: 0.06, loyalty_workshop: 0.05, loyalty_shop: 0.02,
   point_value: 0.05, redemption_share: 0.5,
   no_show_limit: 3, no_show_suspend_days: 14,
-  wallet_bonus: 0.02, wallet_bonus_company: 0.02, wallet_bonus_company_transfer: 0.03, tow_fee: 150,
+  wallet_bonus: 0.02, wallet_bonus_transfer: 0.03, topup_bonus_min: 500, tow_fee: 150,
   fee_to_workshop: 25, fee_to_customer: 35, silver: 3000, platinum: 10000, silver_bonus: 0.1, platinum_bonus: 0.2,
 };
 
@@ -268,7 +268,7 @@ function walletRefund(o: Any) {
 }
 const companySpend = (cid: number, since: Date) => r2(db.orders.filter((o: Any) => o.company_id === cid && o.status !== "cancelled"
   && !["pending", "rejected"].includes(o.approval) && Date.parse(o.created_at) >= since.getTime()).reduce((a: number, o: Any) => a + o.total, 0));
-const bonusRate = (t: string, method: string) => t === "company" ? (["transfer", "sadad"].includes(method) ? S.wallet_bonus_company_transfer : S.wallet_bonus_company) : S.wallet_bonus;
+const bonusRate = (method: string, amount: number) => (["transfer", "sadad"].includes(method) && amount >= S.topup_bonus_min ? S.wallet_bonus_transfer : S.wallet_bonus);
 const KIND_NAMES: Record<string, string> = { parts: "قطع غيار", tires: "كفرات", batteries: "بطاريات", oils: "زيوت" };
 function maintenance(cars: Any[]) {
   const ids = cars.map((c) => c.id);
@@ -508,7 +508,7 @@ on("GET", "/me/points", () => {
 on("GET", "/me/maintenance", () => maintenance(myCars(needCustomer())));
 on("GET", "/me/wallet", () => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
-  return { balance: walletBalance(t, id), owner: t, bonus: { transfer: bonusRate(t, "transfer"), sadad: bonusRate(t, "sadad") },
+  return { balance: walletBalance(t, id), owner: t, bonus: { base: S.wallet_bonus, transfer: S.wallet_bonus_transfer, min: S.topup_bonus_min },
     entries: db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reverse().slice(0, 100)
       .map((e: Any) => ({ amount: e.amount, kind: e.kind, note: e.note, order_id: e.order_id, at: e.created_at })),
     pending_topups: db.topups.filter((x: Any) => x.owner_type === t && x.owner_id === id && x.status === "pending")
@@ -522,11 +522,11 @@ on("POST", "/me/wallet/topup-request", ({ b }) => {
   if (!(amount >= 50 && amount <= 500000)) fail(422, "أقل شحن 50 ريال");
   if (["mada", "apple_pay", "stc_pay"].includes(method)) fail(409, "الشحن بمدى وApple Pay وSTC Pay يتفعّل بعد ربط مزود الدفع");
   // in the demo the money "arrives" at once so you can see the bonus; in the real app the admin confirms it first
-  const bonus = r2(amount * bonusRate(t, method));
+  const rate = bonusRate(method, amount), bonus = r2(amount * rate);
   db.topups.push({ id: newId("topups"), owner_type: t, owner_id: id, amount, method, status: "confirmed", created_at: now() });
   walletAdd(t, id, amount, "topup", method === "sadad" ? "فاتورة سداد" : "تحويل بنكي");
-  walletAdd(t, id, bonus, "bonus", `${Math.round(bonusRate(t, method) * 100)}%`);
-  return { id: db.topups.length, method, bonus_rate: bonusRate(t, method), bonus,
+  walletAdd(t, id, bonus, "bonus", `${Math.round(rate * 100)}%`);
+  return { id: db.topups.length, method, bonus_rate: rate, bonus,
     how: `بالتجربة انضاف المبلغ مباشرة مع ${bonus} ريال زيادة. بالتطبيق الحقيقي ${method === "sadad" ? "تطلع لك فاتورة سداد تدفعها من بنكك" : "تحوّل لحساب ترباس"} وأول ما يوصل المبلغ ينضاف.` };
 });
 // company dashboard

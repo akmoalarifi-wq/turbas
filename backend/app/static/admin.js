@@ -109,7 +109,7 @@ const tabs = {
     const rows = await api("/admin/rates");
     const v = view();
     v.append(el("p", "النسب تنطبق على الطلبات الجديدة بس، وكل طلب قديم يبقى على نسبته."));
-    rows.forEach((r) => v.append(form([["percent", `${r.label} (الحين ${r.percent}%)`, "number"]], "حفظ", async (d) => {
+    rows.forEach((r) => v.append(form([["percent", `${r.label} (الحين ${r.percent}${r.unit === "SAR" ? " ريال" : "%"})`, "number"]], "حفظ", async (d) => {
       await api(`/admin/rates/${r.key}`, { method: "PUT", body: { percent: Number(d.percent) } }); tabs.rates();
     })));
   },

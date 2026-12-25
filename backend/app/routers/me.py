@@ -83,7 +83,8 @@ def my_wallet(p: Principal = Depends(require_customer), db: Session = Depends(ge
     pending = db.scalars(select(TopupRequest).where(TopupRequest.owner_type == otype, TopupRequest.owner_id == oid,
                                                     TopupRequest.status == "pending"))
     return {"balance": wallet_balance(db, otype, oid), "owner": otype,
-            "bonus": {"transfer": topup_bonus_rate(db, otype, "transfer"), "sadad": topup_bonus_rate(db, otype, "sadad")},
+            "bonus": {"base": rates(db)["wallet_bonus"], "transfer": rates(db)["wallet_bonus_transfer"],
+                      "min": rates(db)["topup_bonus_min"]},
             "entries": [{"amount": e.amount, "kind": e.kind, "note": e.note, "order_id": e.order_id,
                          "at": e.created_at.isoformat()} for e in entries],
             "pending_topups": [{"id": t.id, "amount": t.amount, "method": t.method, "at": t.created_at.isoformat()}
@@ -109,7 +110,7 @@ def topup_request(body: TopupIn, p: Principal = Depends(require_customer), db: S
     t = TopupRequest(owner_type=otype, owner_id=oid, amount=round(body.amount, 2), method=body.method)
     db.add(t)
     db.commit()
-    bonus = topup_bonus_rate(db, otype, body.method)
+    bonus = topup_bonus_rate(db, body.method, body.amount)
     how = ("بنصدر لك فاتورة سداد بالمبلغ تدفعها من تطبيق بنكك، وأول ما تندفع ينضاف الرصيد." if body.method == "sadad"
            else "حوّل المبلغ لحساب ترباس البنكي، وأول ما يوصل ينضاف الرصيد.")
     return {"id": t.id, "method": body.method, "bonus_rate": bonus, "bonus": round(body.amount * bonus, 2), "how": how}

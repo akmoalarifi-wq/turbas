@@ -84,11 +84,12 @@ RATE_KEYS = {
     "commission_parts_commercial": "عمولة ترباس على القطع التجارية",
     "commission_genuine": "عمولة ترباس على القطع الأصلية والكفرات والبطاريات والزيوت",
     "loyalty_shop": "نقاط الولاء من المحلات",
-    "wallet_bonus": "زيادة شحن المحفظة للأفراد (من عمولة ترباس)",
-    "wallet_bonus_company": "زيادة شحن محفظة الشركات",
-    "wallet_bonus_company_transfer": "زيادة شحن الشركات بالتحويل البنكي أو سداد",
+    "wallet_bonus": "زيادة شحن المحفظة (من عمولة ترباس)",
+    "wallet_bonus_transfer": "زيادة الشحن بالتحويل البنكي أو سداد",
+    "topup_bonus_min": "أقل مبلغ لزيادة التحويل وسداد",
 }
-RATE_MAX = {"wallet_bonus": 3, "wallet_bonus_company": 3, "wallet_bonus_company_transfer": 3}
+RATE_MAX = {"wallet_bonus": 3, "wallet_bonus_transfer": 3}
+SAR_KEYS = {"topup_bonus_min"}  # stored in riyals, not as a rate
 
 
 def rates(db: Session) -> dict[str, float]:
@@ -96,8 +97,8 @@ def rates(db: Session) -> dict[str, float]:
     s = get_settings()
     out = {"commission_workshop": s.commission_workshop, "loyalty_workshop": s.loyalty_rate_workshop,
            "commission_parts_commercial": s.commission_parts_commercial, "commission_genuine": s.commission_genuine,
-           "loyalty_shop": s.loyalty_shop, "wallet_bonus": s.wallet_bonus, "wallet_bonus_company": s.wallet_bonus_company,
-           "wallet_bonus_company_transfer": s.wallet_bonus_company_transfer}
+           "loyalty_shop": s.loyalty_shop, "wallet_bonus": s.wallet_bonus, "wallet_bonus_transfer": s.wallet_bonus_transfer,
+           "topup_bonus_min": s.topup_bonus_min}
     for r in db.scalars(select(RateSetting)):
         if r.key in out:
             out[r.key] = r.value
@@ -393,8 +394,9 @@ def company_spend(db: Session, company_id: int, since) -> float:
         Order.created_at >= since)) or 0), 2)
 
 
-def topup_bonus_rate(db: Session, owner_type: str, method: str) -> float:
+def topup_bonus_rate(db: Session, method: str, amount: float) -> float:
+    """Same for companies and people: 3% by bank transfer or SADAD from the minimum (500) up, otherwise 2%."""
     r = rates(db)
-    if owner_type == "company":
-        return r["wallet_bonus_company_transfer"] if method in ("transfer", "sadad") else r["wallet_bonus_company"]
+    if method in ("transfer", "sadad") and amount >= r["topup_bonus_min"]:
+        return r["wallet_bonus_transfer"]
     return r["wallet_bonus"]

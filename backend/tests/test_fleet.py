@@ -89,11 +89,13 @@ def test_individual_wallet_and_maintenance(client):
     admin = login(client, "0555555555", role="admin")
     cust = login(client, "0551235001")
     car = _car(client, cust)
-    client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 500})
+    # under 500 a transfer gets the usual 2%; from 500 up it gets 3%
+    assert client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 300}).json()["bonus"] == 6
     t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
-    client.put("/api/v1/admin/rates/wallet_bonus", headers=admin, json={"percent": 3})
+    client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": False})
+    assert client.post("/api/v1/me/wallet/topup-request", headers=cust, json={"amount": 500}).json()["bonus"] == 15
+    t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
     client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True})
-    client.put("/api/v1/admin/rates/wallet_bonus", headers=admin, json={"percent": 2})
     w = client.get("/api/v1/me/wallet", headers=cust).json()
     assert w["balance"] == 515 and {e["kind"] for e in w["entries"]} == {"topup", "bonus"}
     off = _ws_offer(client)

@@ -14,7 +14,7 @@ from ..models import (
     ServiceDef, TopupRequest, User, WalletEntry, WarrantyReview, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
-from ..services import RATE_KEYS, RATE_MAX, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, wallet_balance
+from ..services import RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, wallet_balance
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -74,11 +74,12 @@ def stats(db: Session = Depends(get_db)):
 @router.get("/rates")
 def get_rates(db: Session = Depends(get_db)):
     r = rates(db)
-    return [{"key": k, "label": label, "percent": round(r[k] * 100, 2)} for k, label in RATE_KEYS.items()]
+    return [{"key": k, "label": label, "unit": "SAR" if k in SAR_KEYS else "%",
+             "percent": round(r[k], 2) if k in SAR_KEYS else round(r[k] * 100, 2)} for k, label in RATE_KEYS.items()]
 
 
 class RateIn(BaseModel):
-    percent: float = Field(ge=0, le=40)
+    percent: float = Field(ge=0, le=100_000)  # a percent, or riyals for the minimum
 
 
 @router.put("/rates/{key}")
@@ -86,13 +87,17 @@ def set_rate(key: str, body: RateIn, db: Session = Depends(get_db)):
     """Applies to new orders only; each order keeps the rates it was made with."""
     if key not in RATE_KEYS:
         raise HTTPException(404, "غير موجود")
-    if body.percent > RATE_MAX.get(key, 40):
-        raise HTTPException(422, f"الحد الأعلى {RATE_MAX[key]}%")
+    if key in SAR_KEYS:
+        value = body.percent
+    else:
+        if body.percent > RATE_MAX.get(key, 40):
+            raise HTTPException(422, f"الحد الأعلى {RATE_MAX.get(key, 40)}%")
+        value = body.percent / 100
     row = db.get(RateSetting, key)
     if row:
-        row.value = body.percent / 100
+        row.value = value
     else:
-        db.add(RateSetting(key=key, value=body.percent / 100))
+        db.add(RateSetting(key=key, value=value))
     db.commit()
     return get_rates(db)
 
@@ -186,7 +191,7 @@ def decide_topup(topup_id: int, body: TopupDecisionIn, db: Session = Depends(get
     t.status, t.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
     if body.confirm:
         amount = round(body.amount or t.amount, 2)
-        bonus = round(amount * topup_bonus_rate(db, t.owner_type, t.method), 2)
+        bonus = round(amount * topup_bonus_rate(db, t.method, amount), 2)
         db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=amount, kind="topup", note="شحن رصيد"))
         if bonus > 0:
             db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=bonus, kind="bonus",

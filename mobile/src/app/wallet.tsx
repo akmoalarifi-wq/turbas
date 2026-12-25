@@ -5,7 +5,7 @@ import { api, sar } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { Button, C, Card, Chip, ErrorText, Input, Loading, T } from "../components/ui";
 
-type Wallet = { balance: number; owner: string; bonus: { transfer: number; sadad: number }; note: string;
+type Wallet = { balance: number; owner: string; bonus: { base: number; transfer: number; min: number }; note: string;
   entries: { amount: number; kind: string; note: string; at: string }[]; pending_topups: { id: number; amount: number; method: string }[] };
 const KIND: Record<string, string> = { topup: "شحن", bonus: "زيادة من ترباس", spend: "طلب", refund: "إرجاع", payment: "سداد" };
 
@@ -21,8 +21,9 @@ export default function WalletScreen() {
   useFocusEffect(useCallback(() => { load(); }, []));
   if (!w) return <Loading />;
   const canTopup = w.owner === "user" || me?.company?.role === "manager";
-  const rate = w.bonus[method];
   const n = Number(amount) || 0;
+  const rate = n >= w.bonus.min ? w.bonus.transfer : w.bonus.base;
+  const pct = (x: number) => `${Math.round(x * 100)}%`;
   return (
     <ScrollView contentContainerStyle={{ padding: 16 }}>
       <Card>
@@ -34,9 +35,10 @@ export default function WalletScreen() {
       {canTopup && (
         <Card>
           <T bold>اشحن واكسب زيادة</T>
+          <T muted>بالتحويل أو سداد: {pct(w.bonus.transfer)} زيادة من {sar(w.bonus.min)} وفوق، وأقل من كذا {pct(w.bonus.base)}.</T>
           <View style={{ flexDirection: "row-reverse", flexWrap: "wrap" }}>
-            <Chip label={`تحويل بنكي (+${Math.round(w.bonus.transfer * 100)}%)`} on={method === "transfer"} onPress={() => setMethod("transfer")} />
-            <Chip label={`فاتورة سداد (+${Math.round(w.bonus.sadad * 100)}%)`} on={method === "sadad"} onPress={() => setMethod("sadad")} />
+            <Chip label="تحويل بنكي" on={method === "transfer"} onPress={() => setMethod("transfer")} />
+            <Chip label="فاتورة سداد" on={method === "sadad"} onPress={() => setMethod("sadad")} />
             {["مدى", "Apple Pay", "STC Pay"].map((x) => <Chip key={x} label={`${x} (قريباً)`} onPress={() => {}} />)}
           </View>
           <View style={{ flexDirection: "row-reverse", flexWrap: "wrap" }}>
