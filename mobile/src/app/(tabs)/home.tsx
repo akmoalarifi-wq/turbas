@@ -29,12 +29,13 @@ export default function HomeScreen() {
   const [err, setErr] = useState<string | null>(null);
   const answer = async (a: "accept" | "reject") => {
     setErr(null);
-    try { await api(`/me/company-invite/${a}`, { method: "POST" }); await refresh(); } catch (e: any) { setErr(e.message); }
+    try { await api(`/me/company-invite/${a}`, { method: "POST" }); await refresh(); await loadCar(); } catch (e: any) { setErr(e.message); }
   };
   const [areas, setAreas] = useState<{ id: number; name: string }[]>([]);
   const [home, setHome] = useState<Home | null>(null);
   const [car, setCar] = useState<{ label: string } | null>(null);
-  useFocusEffect(useCallback(() => { refresh(); api<{ label: string }[]>("/me/cars").then((c) => setCar(c[0] ?? null)); }, []));
+  const loadCar = () => api<{ label: string }[]>("/me/cars").then((c) => setCar(c[0] ?? null));
+  useFocusEffect(useCallback(() => { refresh(); loadCar(); }, []));
 
   useEffect(() => {
     api("/areas").then((a) => { setAreas(a); if (!areaId && a[0]) setAreaId(a[0].id); });

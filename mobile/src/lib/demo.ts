@@ -248,7 +248,9 @@ db.companies = []; db.wallet = []; db.topups = [];
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const userOf = (uid: number) => byId("users", uid);
 const companyOf = (uid: number) => { const u = userOf(uid); return u?.company_id ? byId("companies", u.company_id) : null; };
-const carOk = (car: Any, uid: number) => !!car && (car.company_id ? car.company_id === userOf(uid)?.company_id : car.user_id === uid);
+// a company member works with the company's cars; their own cars come back when they leave
+const carOk = (car: Any, uid: number) => !!car && (userOf(uid)?.company_id ? car.company_id === userOf(uid).company_id
+  : !car.company_id && car.user_id === uid);
 const myCars = (uid: number) => db.cars.filter((c: Any) => carOk(c, uid));
 const walletOwner = (uid: number): [string, number] => { const c = companyOf(uid); return c ? ["company", c.id] : ["user", uid]; };
 const walletBalance = (t: string, id: number) => r2(db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reduce((a: number, e: Any) => a + e.amount, 0));
@@ -487,6 +489,7 @@ on("GET", "/me", () => {
   return { id: u.id, name: u.name, phone: u.phone, points: pointsBalance(uid), annual_spend: spend, ...tierFor(spend),
     suspended_until: susp, no_shows: db.orders.filter((o: Any) => o.user_id === uid && o.no_show).length,
     has_car: myCars(uid).length > 0, wallet: walletBalance(...walletOwner(uid)),
+    company_invite: u.company_invite_id ? { company: byId("companies", u.company_invite_id).name, role: u.company_invite_role } : null,
     company: u.company_id ? { id: u.company_id, name: byId("companies", u.company_id).name, role: u.company_role, billing: byId("companies", u.company_id).billing } : null };
 });
 on("PATCH", "/me", ({ b }) => { byId("users", needCustomer()).name = String(b.name ?? "").trim(); return { ok: true }; });
@@ -592,7 +595,9 @@ on("GET", "/company", () => {
     wallet: walletBalance("company", c.id), maintenance: maintenance(db.cars.filter((x: Any) => x.company_id === c.id)),
     pending_approvals: db.orders.filter((o: Any) => o.company_id === c.id && o.approval === "pending").reverse()
       .map((o: Any) => ({ order_id: o.id, title: o.title, total: o.total, car: o.car_summary, by: userOf(o.user_id).name || "موظف", at: o.created_at })),
-    members: db.users.filter((x: Any) => x.company_id === c.id && x.phone).map((x: Any) => ({ id: x.id, name: x.name, phone: x.phone, role: x.company_role })) };
+    members: db.users.filter((x: Any) => x.company_id === c.id && x.phone).map((x: Any) => ({ id: x.id, name: x.name, phone: x.phone, role: x.company_role })),
+    invites: u.company_role === "manager" ? db.users.filter((x: Any) => x.company_invite_id === c.id && x.phone)
+      .map((x: Any) => ({ id: x.id, phone: x.phone, role: x.company_invite_role })) : [] };
 });
 on("PATCH", "/company", ({ b }) => {
   const { c } = manager();
@@ -604,16 +609,27 @@ on("POST", "/company/members", ({ b }) => {
   const digits = String(b.phone ?? "").replace(/\D/g, "").slice(-9);
   if (!/^5\d{8}$/.test(digits)) fail(422, "رقم الجوال غلط");
   let u = db.users.find((x: Any) => x.phone === "+966" + digits);
-  if (u?.company_id && u.company_id !== c.id) fail(409, "هالرقم تابع لشركة ثانية");
+  if (u?.company_id && u.company_id !== c.id) fail(409, "هالرقم مربوط بشركة ثانية");
+  const role = b.role === "manager" ? "manager" : "member";
+  // someone who already uses Terbas gets a request and joins only if they accept
+  if (u && !u.company_id) { Object.assign(u, { company_invite_id: c.id, company_invite_role: role }); return { id: u.id, invited: true }; }
   if (!u) { u = { id: newId("users"), name: String(b.name ?? "").trim(), phone: "+966" + digits }; db.users.push(u); }
-  Object.assign(u, { company_id: c.id, company_role: u.company_role === "manager" ? "manager" : "member" });
-  return { id: u.id };
+  Object.assign(u, { company_id: c.id, company_role: role });
+  return { id: u.id, invited: false };
 });
 on("DELETE", "/company/members/:id", ({ p }) => {
   const { c } = manager(), u = byId("users", Number(p[0]));
+  if (u && u.company_invite_id === c.id) { Object.assign(u, { company_invite_id: null, company_invite_role: "" }); return { ok: true }; }
   if (!u || u.company_id !== c.id) fail(404, "غير موجود");
   if (u.company_role === "manager") fail(409, "ما تقدر تشيل المسؤول");
   Object.assign(u, { company_id: null, company_role: null });
+  return { ok: true };
+});
+on("POST", "/me/company-invite/:a", ({ p }) => {
+  const u = userOf(needCustomer());
+  if (!u.company_invite_id) fail(404, "ما فيه دعوة تنتظر");
+  if (p[0] === "accept") Object.assign(u, { company_id: u.company_invite_id, company_role: u.company_invite_role || "member" });
+  Object.assign(u, { company_invite_id: null, company_invite_role: "" });
   return { ok: true };
 });
 on("POST", "/me/company/leave", () => {
