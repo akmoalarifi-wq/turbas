@@ -1,5 +1,5 @@
-import { router, Stack, useLocalSearchParams } from "expo-router";
-import { useEffect, useState } from "react";
+import { router, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useCallback, useEffect, useState } from "react";
 import { FlatList, Image, ScrollView, View } from "react-native";
 import { api, mediaUrl, sar } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
@@ -32,8 +32,8 @@ export default function Products() {
     api<Ref>("/reference").then(setRef);
     api<Car[]>("/me/cars").then((c) => setCar(c[0] ?? null));
   }, []);
-  useEffect(() => {
-    setItems(null);
+  // again each time the list shows, so a price the shop just changed isn't the old one
+  useFocusEffect(useCallback(() => {
     const [w, rest] = size ? size.split("/") : [undefined, undefined];
     const [a, r] = rest ? rest.split("R") : [undefined, undefined];
     api<Product[]>("/products", { query: {
@@ -42,7 +42,7 @@ export default function Products() {
       car_brand_id: mine ? car?.brand_id : undefined, car_model_id: mine ? car?.model_id : undefined,
       car_generation_id: mine ? car?.generation_id : undefined,
     } }).then(setItems).catch((e) => setErr(e.message));
-  }, [kind, areaId, brand, size, ah, visc, q, sort, mine, car]);
+  }, [kind, areaId, brand, size, ah, visc, q, sort, mine, car]));
 
   const brands = !ref ? [] : kind === "tires" ? ref.tire_brands : kind === "batteries" ? ref.battery_brands : kind === "oils" ? ref.oil_brands : [];
   const row = (children: React.ReactNode) => <ScrollView horizontal showsHorizontalScrollIndicator={false}><View style={{ flexDirection: "row" }}>{children}</View></ScrollView>;

@@ -1,7 +1,7 @@
 import { router, useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 import { FlatList } from "react-native";
-import { api, sar, STATUS } from "../../lib/api";
+import { api, localDate, sar, STATUS } from "../../lib/api";
 import { Card, Loading, Screen, T } from "../../components/ui";
 
 type Row = { id: number; title: string; status: string; total: number; created_at: string };
@@ -16,7 +16,7 @@ export default function Orders() {
       renderItem={({ item }) => (
         <Card onPress={() => router.push({ pathname: "/order/[id]", params: { id: item.id } })}>
           <T bold>{item.title}</T>
-          <T muted>{STATUS[item.status] ?? item.status} · {sar(item.total)} · {item.created_at.slice(0, 10)}</T>
+          <T muted>{STATUS[item.status] ?? item.status} · {sar(item.total)} · {localDate(item.created_at)}</T>
         </Card>
       )} />
   );

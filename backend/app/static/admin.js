@@ -100,6 +100,7 @@ const tabs = {
       [(r) => ({ pending: "ينتظر", confirmed: "مؤكد", rejected: "مرفوض" }[r.status]), "الحالة"], [(r) => r.at.slice(0, 16), "الوقت"]], (r) => {
       if (r.status !== "pending") return;
       view_append(form([["bank_ref", "رقم العملية من كشف الحساب البنكي"], ["amount", `المبلغ اللي وصل فعلاً (${r.amount})`, "number"]], "أكد الشحن", async (d) => {
+        if (!confirm(`تضيف ${d.amount || r.amount} ريال لـ ${r.who}؟ ما ينلغي بعد التأكيد.`)) return;
         await api(`/admin/topups/${r.id}`, { body: { confirm: true, amount: num(d.amount), bank_ref: d.bank_ref } }); tabs.topups();
       }));
       view_append(form([], "ارفض", async () => { await api(`/admin/topups/${r.id}`, { body: { confirm: false } }); tabs.topups(); }));
@@ -120,6 +121,9 @@ const tabs = {
     const v = view();
     v.append(el("p", "النسب تنطبق على الطلبات الجديدة بس، وكل طلب قديم يبقى على نسبته."));
     rows.forEach((r) => v.append(form([["percent", `${r.label} (الحين ${r.percent}${r.unit === "SAR" ? " ريال" : "%"})`, "number"]], "حفظ", async (d) => {
+      // an empty box would save 0%, and Terbas would earn nothing from every new order
+      if (d.percent === "") throw new Error("اكتب النسبة أول");
+      if (!confirm(`${r.label}: من ${r.percent} إلى ${d.percent}؟`)) return;
       await api(`/admin/rates/${r.key}`, { method: "PUT", body: { percent: Number(d.percent) } }); tabs.rates();
     })));
   },

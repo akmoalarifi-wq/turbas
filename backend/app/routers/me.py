@@ -9,13 +9,14 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
-    AuthSession, Car, Company, Order, PointsEntry, Reward, ServiceDef, TopupRequest, User, VehicleGeneration, VehicleModel,
+    AuthSession, Car, Company, Order, PointsEntry, PushToken, Reward, ServiceDef, SupportMessage, TopupRequest, User,
+    VehicleGeneration, VehicleModel,
     WalletEntry, WithdrawRequest, utcnow,
 )
 from ..security import Principal, require_customer
 from ..services import (
     annual_spend, car_owner_ok, car_summary, maintenance_summary, next_expiry, no_shows, point_value, points_balance, rates,
-    gift_clawback_due, lock_wallet, tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts, withdrawable,
+    gift_clawback_due, lock_wallet, mask_contacts, tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts, withdrawable,
 )
 
 router = APIRouter(prefix="/me", tags=["me"])
@@ -57,9 +58,9 @@ def me(p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
     suspended = u.suspended_until if u.suspended_until and u.suspended_until > utcnow() else None
     return {"id": u.id, "name": u.name, "phone": u.phone, "points": points_balance(db, u.id),
             "suspended_until": suspended and suspended.isoformat(), "no_shows": no_shows(db, u.id),
-            "company": _company_brief(db, u), "wallet": wallet_balance(db, *wallet_owner(db, u.id)),
+            "company": _company_brief(db, u), "company_invite": _invite_brief(db, u), "wallet": wallet_balance(db, *wallet_owner(db, u.id)),
             "annual_spend": spend, **tier_for(spend),
-            "has_car": db.scalar(select(Car.id).where(Car.user_id == u.id)) is not None}
+            "has_car": db.scalar(_my_cars_q(db, p).limit(1)) is not None}  # a driver has the company's cars
 
 
 def _company_brief(db: Session, u: User) -> dict | None:
@@ -67,6 +68,43 @@ def _company_brief(db: Session, u: User) -> dict | None:
         return None
     c = db.get(Company, u.company_id)
     return {"id": c.id, "name": c.name, "role": u.company_role, "billing": c.billing}
+
+
+# ---------- joining and leaving a company ----------
+def _invite_brief(db: Session, u: User) -> dict | None:
+    c = u.company_invite_id and db.get(Company, u.company_invite_id)
+    return {"company": c.name, "role": u.company_invite_role} if c else None
+
+
+@router.post("/company-invite/{answer}")
+def answer_invite(answer: Literal["accept", "reject"], p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
+    """A company's manager can only ask. Joining switches the app to the company's cars and wallet, so it's their choice;
+    their own cars, wallet and points stay theirs and come back when they leave."""
+    u = _user(db, p)
+    if not u.company_invite_id:
+        raise HTTPException(404, "ما فيه دعوة تنتظر")
+    if answer == "accept":
+        u.company_id, u.company_role = u.company_invite_id, u.company_invite_role or "member"
+    u.company_invite_id, u.company_invite_role = None, ""
+    db.commit()
+    return {"ok": True}
+
+
+def _sole_manager(db: Session, u: User) -> bool:
+    return u.company_role == "manager" and not db.scalar(select(User.id).where(
+        User.company_id == u.company_id, User.company_role == "manager", User.id != u.id, User.deleted_at.is_(None)).limit(1))
+
+
+@router.post("/company/leave")
+def leave_company(p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
+    u = _user(db, p)
+    if not u.company_id:
+        raise HTTPException(404, "حسابك مو مربوط بشركة")
+    if _sole_manager(db, u):
+        raise HTTPException(409, "أنت المسؤول الوحيد. عيّن مسؤول ثاني أول")
+    u.company_id, u.company_role = None, ""
+    db.commit()
+    return {"ok": True}
 
 
 @router.get("/maintenance")
@@ -100,7 +138,7 @@ def my_wallet(p: Principal = Depends(require_customer), db: Session = Depends(ge
 
 
 class WithdrawIn(BaseModel):
-    amount: float = Field(gt=0, le=10_000_000)
+    amount: float = Field(ge=0.01, le=10_000_000)
 
 
 @router.post("/wallet/withdraw-request", status_code=201)
@@ -163,7 +201,7 @@ def topup_request(body: TopupIn, p: Principal = Depends(require_customer), db: S
 @router.patch("")
 def update_me(body: ProfileIn, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
     u = _user(db, p)
-    u.name = body.name.strip()
+    u.name = mask_contacts(body.name.strip(), 80)  # the workshop sees the first name
     db.commit()
     return {"ok": True}
 
@@ -275,11 +313,27 @@ def delete_account(p: Principal = Depends(require_customer), db: Session = Depen
     """In-app account deletion (App Store rule + PDPL). Orders stay for accounting, without personal data."""
     if db.scalar(select(Order.id).where(Order.user_id == p.id, Order.status.in_(ACTIVE))):
         raise HTTPException(409, "عندك طلب مفتوح، أنهه أو ألغه قبل حذف الحساب")
-    db.execute(update(Order).where(Order.user_id == p.id).values(car_id=None))
+    u = _user(db, p)
+    if u.company_id and _sole_manager(db, u):
+        raise HTTPException(409, "أنت المسؤول الوحيد بالشركة. عيّن مسؤول ثاني قبل حذف الحساب")
+    # their own money never disappears with the account
+    lock_wallet(db, "user", p.id)
+    waiting = [db.scalar(select(m.id).where(m.owner_type == "user", m.owner_id == p.id, m.status == "pending").limit(1))
+               for m in (WithdrawRequest, TopupRequest)]
+    if any(waiting):
+        raise HTTPException(409, "عندك شحن أو سحب ما انتهى بالمحفظة. احذف الحساب بعد ما يخلص")
+    if withdrawable(db, "user", p.id) > 0:
+        raise HTTPException(409, f"عندك {withdrawable(db, 'user', p.id)} ريال كاش بمحفظتك. اسحبها أول وبعدها احذف الحساب")
+    # what stays for accounting has no address or words of theirs in it
+    db.execute(update(Order).where(Order.user_id == p.id).values(delivery_address="", tow_address="", customer_note=""))
+    own_cars = select(Car.id).where(Car.user_id == p.id, Car.company_id.is_(None))
+    db.execute(update(Order).where(Order.car_id.in_(own_cars)).values(car_id=None).execution_options(synchronize_session=False))
+    db.execute(delete(PushToken).where(PushToken.role == "customer", PushToken.subject_id == p.id))
+    db.execute(delete(SupportMessage).where(SupportMessage.role == "customer", SupportMessage.subject_id == p.id))
     db.execute(delete(Car).where(Car.user_id == p.id, Car.company_id.is_(None)))
     db.execute(update(AuthSession).where(AuthSession.role == "customer", AuthSession.subject_id == p.id)
                .values(revoked=True))
-    u = _user(db, p)
     u.phone, u.name, u.deleted_at = None, "", utcnow()
+    u.company_id, u.company_role, u.company_invite_id, u.company_invite_role = None, "", None, ""
     db.commit()
     return {"ok": True}

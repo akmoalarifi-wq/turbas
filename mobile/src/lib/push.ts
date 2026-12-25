@@ -10,6 +10,10 @@ if (Platform.OS !== "web") {
   });
 }
 
+let current = "";
+/** This device's token, so signing out can stop its notifications. */
+export const pushToken = () => current;
+
 /** Ask for permission and send this device's push token to the server. Never throws. */
 export async function registerForPush() {
   try {
@@ -23,6 +27,7 @@ export async function registerForPush() {
     const projectId = Constants.expoConfig?.extra?.eas?.projectId ?? Constants.easConfig?.projectId;
     if (!projectId) return; // set once the Expo (EAS) project exists
     const { data } = await Notifications.getExpoPushTokenAsync({ projectId });
+    current = data;
     await api("/push-token", { body: { token: data } });
   } catch {
     // notifications are optional

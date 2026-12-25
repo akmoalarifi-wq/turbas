@@ -251,7 +251,9 @@ def test_topup_needs_a_bank_reference_and_one_transfer_confirms_once(client):
     assert client.post(f"/api/v1/admin/topups/{t2['id']}", headers=admin, json={"confirm": True, "bank_ref": "TRX-7001"}).status_code == 409
 
 
-def test_no_show_and_admin_cancel_refund_the_wallet(client):
+def test_no_show_and_admin_cancel_refund_the_wallet(client, monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "no_show_wait_hours", 0)
     admin = login(client, "0555555555", role="admin")
     cust = login(client, "0551235008")
     car = _car(client, cust)

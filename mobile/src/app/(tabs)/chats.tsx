@@ -1,7 +1,7 @@
 import { router, useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 import { FlatList, View } from "react-native";
-import { api, STATUS } from "../../lib/api";
+import { api, localTime, STATUS } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Button, Card, Loading, T } from "../../components/ui";
 
@@ -29,7 +29,7 @@ export default function Chats() {
         <Card onPress={() => router.push({ pathname: "/chat/[id]", params: { id: item.order_id } })}>
           <View style={{ flexDirection: "row-reverse", justifyContent: "space-between" }}>
             <T bold>{item.with} · #{item.order_id}</T>
-            <T muted>{item.has_messages ? item.last_at.slice(11, 16) : ""}</T>
+            <T muted>{item.has_messages ? localTime(item.last_at) : ""}</T>
           </View>
           <T muted>{item.title} · {STATUS[item.status] ?? item.status}</T>
           <T>{item.has_messages ? `${item.last_from === role ? "أنت: " : ""}${item.last_message}` : "ابدأ المحادثة"}</T>

@@ -9,7 +9,7 @@ from ..db import get_db
 from ..models import Order, PushToken
 from ..payments import get_payments
 from ..security import Principal, current_principal, require_customer
-from ..services import award_points_if_due
+from ..services import LOCK, award_points_if_due, take_points_back
 
 router = APIRouter(tags=["payments"])
 
@@ -19,7 +19,8 @@ def start_payment(order_id: int, p: Principal = Depends(require_customer), db: S
     o = db.get(Order, order_id)
     if not o or o.user_id != p.id:
         raise HTTPException(404, "الطلب غير موجود")
-    if o.payment_method == "cash" or o.payment_status != "unpaid" or o.status == "cancelled" or o.total <= 0:
+    # wallet and company orders are already paid from the balance
+    if o.payment_method in ("cash", "wallet", "company") or o.payment_status != "unpaid" or o.status == "cancelled" or o.total <= 0:
         raise HTTPException(409, "هذا الطلب ما يحتاج دفع إلكتروني")
     co = get_payments().create_checkout(o)
     o.payment_reference = co.reference
@@ -34,16 +35,18 @@ async def payment_webhook(request: Request, db: Session = Depends(get_db)):
         ev = get_payments().parse_webhook(body, request.headers.get("X-Signature", ""))
     except PermissionError:
         raise HTTPException(401, "bad signature")
-    o = db.get(Order, ev.order_id)
+    o = db.get(Order, ev.order_id, with_for_update=LOCK)
     if not o or o.payment_reference != ev.reference:
         raise HTTPException(404, "unknown payment")
     if ev.status == "paid" and o.payment_status == "unpaid":
         if round(ev.amount, 2) != round(o.total, 2):
             raise HTTPException(409, "amount mismatch")
-        o.payment_status = "paid"
+        # money that lands after the order was cancelled is owed back
+        o.payment_status = "refund_pending" if o.status == "cancelled" else "paid"
         award_points_if_due(db, o)
     elif ev.status == "refunded" and o.payment_status in ("paid", "refund_pending"):
         o.payment_status = "refunded"
+        take_points_back(db, o)
     db.commit()
     return {"ok": True}
 

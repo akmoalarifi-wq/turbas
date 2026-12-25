@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     otp_per_phone_per_hour: int = 5
     otp_per_ip_per_hour: int = 20
     otp_global_per_hour: int = 500  # caps SMS spend if someone rotates numbers and IPs
+    # Where the caller's real address comes from, for the per-IP limit. Set ONE in production, after checking what the
+    # host really sends: a header the host always overwrites (e.g. cf-connecting-ip), or how many proxies add to
+    # X-Forwarded-For (the address is counted from the right, because callers can put anything on the left).
+    client_ip_header: str = ""
+    trusted_proxies: int = 0
     max_open_orders: int = 10
     # App Store / Play review: one customer phone that accepts a fixed code. Leave empty except during review.
     review_phone: str = ""
@@ -54,6 +59,7 @@ class Settings(BaseSettings):
     no_show_limit: int = 3  # no-shows within no_show_window_days suspend ordering
     no_show_window_days: int = 90
     no_show_suspend_days: int = 14
+    no_show_wait_hours: float = 24  # a no-show can only be called this long after accepting (and after the appointment)
     # delivery fees carried over from the old site's zones; to confirm with the owner
     delivery_fee_to_workshop: float = 25
     delivery_fee_to_customer: float = 35
@@ -76,6 +82,8 @@ class Settings(BaseSettings):
                 problems.append("TERBAS_STORAGE should be s3 in prod (local disk is wiped on redeploy)")
             if self.database_url.startswith("sqlite"):
                 problems.append("use PostgreSQL in prod")
+            if not self.client_ip_header and not self.trusted_proxies:
+                problems.append("set TERBAS_CLIENT_IP_HEADER or TERBAS_TRUSTED_PROXIES, or everyone shares one sign-in limit")
             if not self.cors_origins:
                 problems.append("TERBAS_CORS_ORIGINS must list allowed origins")
             if self.review_phone and len(self.review_code) != 6:

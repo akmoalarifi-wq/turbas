@@ -39,6 +39,8 @@ def _lines(db: Session, o: Order) -> list[dict]:
         lines.append({"title": ("قطعة: " if a.kind == "parts" else "شغل إضافي: ") + a.title, "qty": 1, "amount": a.price})
     if o.delivery_fee:
         lines.append({"title": "توصيل", "qty": 1, "amount": o.delivery_fee})
+    if o.tow_fee:
+        lines.append({"title": "سطحة ذهاب ورجعة", "qty": 1, "amount": o.tow_fee})
     if o.points_discount:
         lines.append({"title": "خصم نقاط الولاء", "qty": 1, "amount": -o.points_discount})
     return lines
@@ -49,7 +51,10 @@ def issue_invoice(db: Session, o: Order) -> Invoice | None:
     inv = db.scalar(select(Invoice).where(Invoice.order_id == o.id))
     if inv or o.status != "delivered" or o.payment_status != "paid":
         return inv
-    p = db.get(Partner, o.partner_id)
+    p = db.get(Partner, o.partner_id, with_for_update={"key_share": True})  # one number at a time per seller
+    inv = db.scalar(select(Invoice).where(Invoice.order_id == o.id))
+    if inv:  # the other side opened it a moment ago
+        return inv
     seq = (db.scalar(select(func.count()).select_from(Invoice).where(Invoice.partner_id == p.id)) or 0) + 1
     taxed = bool(p.vat_number)
     total = round(o.total, 2)

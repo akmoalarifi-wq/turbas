@@ -1,9 +1,9 @@
 import { router, useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import { api, sar } from "../../lib/api";
+import { api, localDate, sar } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
-import { C, Card, Chip, Loading, Screen, T, Title } from "../../components/ui";
+import { Button, C, Card, Chip, ErrorText, Loading, Screen, T, Title } from "../../components/ui";
 
 type Home = { sections: { id: string; name: string; icon: string }[]; promotions: { id: number; title: string; body: string }[] };
 
@@ -25,11 +25,16 @@ export function DiagnosisCard() {
 }
 
 export default function HomeScreen() {
-  const { me, areaId, setAreaId } = useAuth();
+  const { me, areaId, setAreaId, refresh } = useAuth();
+  const [err, setErr] = useState<string | null>(null);
+  const answer = async (a: "accept" | "reject") => {
+    setErr(null);
+    try { await api(`/me/company-invite/${a}`, { method: "POST" }); await refresh(); } catch (e: any) { setErr(e.message); }
+  };
   const [areas, setAreas] = useState<{ id: number; name: string }[]>([]);
   const [home, setHome] = useState<Home | null>(null);
   const [car, setCar] = useState<{ label: string } | null>(null);
-  useFocusEffect(useCallback(() => { api<{ label: string }[]>("/me/cars").then((c) => setCar(c[0] ?? null)); }, []));
+  useFocusEffect(useCallback(() => { refresh(); api<{ label: string }[]>("/me/cars").then((c) => setCar(c[0] ?? null)); }, []));
 
   useEffect(() => {
     api("/areas").then((a) => { setAreas(a); if (!areaId && a[0]) setAreaId(a[0].id); });
@@ -48,9 +53,20 @@ export default function HomeScreen() {
             <Text style={{ color: C.brand }}>{me?.points ?? 0} نقطة · {me?.tier_name}</Text>
           </Pressable>
         </View>
+        {!!me?.company_invite && (
+          <Card>
+            <T bold>{me.company_invite.company} تبي تضيفك {me.company_invite.role === "manager" ? "كمسؤول" : "كموظف"}</T>
+            <T muted>لو وافقت، تطلب لسيارات الشركة وتدفع من حسابها. محفظتك وسياراتك الخاصة تبقى لك، وترجع لها إذا طلعت من الشركة.</T>
+            <ErrorText msg={err} />
+            <View style={{ flexDirection: "row-reverse" }}>
+              <Button title="موافق" onPress={() => answer("accept")} />
+              <Button kind="ghost" title="رفض" onPress={() => answer("reject")} />
+            </View>
+          </Card>
+        )}
         {!!me?.suspended_until && (
           <Card>
-            <T bold>حسابك موقوف عن الطلبات لين {me.suspended_until.slice(0, 10)}</T>
+            <T bold>حسابك موقوف عن الطلبات لين {localDate(me.suspended_until)}</T>
             <T muted>بسبب عدم الحضور لأكثر من موعد. لو فيه خطأ كلمنا من الدعم الفني.</T>
           </Card>
         )}

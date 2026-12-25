@@ -5,6 +5,7 @@ import { Image, Linking, Platform, Pressable, ScrollView, Text, View } from "rea
 import { api, mediaUrl, sar, STATUS, uploadImage } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Button, C, Card, Chip, ErrorText, Input, Loading, Screen, T } from "../../components/ui";
+import { confirmThen } from "../(tabs)/account";
 
 type Order = { id: number; title: string; status: string; payment_status: string; total: number; car: string;
   provider_code: string; provider_map_url?: string; warranty_days: number; can_review: boolean;
@@ -108,7 +109,7 @@ export default function OrderScreen() {
         {!!o.provider_map_url && <Button kind="ghost" title="الموقع على الخريطة" onPress={() => Linking.openURL(o.provider_map_url!)} />}
         {o.status === "cancelled" && !!o.cancel_reason && <T muted>سبب الإلغاء: {o.cancel_reason}</T>}
         {!isPartner && ["pending_confirm", "confirmed"].includes(o.status) &&
-          <Button kind="ghost" title="إلغاء الطلب" onPress={() => act(() => api(`/orders/${id}/cancel`, { body: {} }))} />}
+          <Button kind="ghost" title="إلغاء الطلب" onPress={() => confirmThen("إلغاء الطلب", "متأكد تبي تلغي هالطلب؟", "ألغِ الطلب", () => act(() => api(`/orders/${id}/cancel`, { body: {} })))} />}
         {isPartner && o.status === "confirmed" && !noShowAsk &&
           <Button kind="ghost" title="العميل ما حضر" onPress={() => setNoShowAsk(true)} />}
         {isPartner && noShowAsk && (
@@ -193,7 +194,7 @@ export default function OrderScreen() {
           <View style={{ flexDirection: "row-reverse", flexWrap: "wrap", justifyContent: "space-between" }}>
             {PHOTO_SLOTS.map(([k, label]) => {
               const url = o.photos[k];
-              const canTake = isPartner && ["confirmed", "in_progress", "delivered"].includes(o.status);
+              const canTake = isPartner && (["confirmed", "in_progress"].includes(o.status) || (o.status === "delivered" && !url));
               return (
                 <Pressable key={k} disabled={!canTake || busyPhoto} onPress={() => takePhoto(k)}
                   style={{ width: "48%", aspectRatio: 4 / 3, marginVertical: 4, borderRadius: 10, borderWidth: 1, borderColor: C.border,

@@ -59,6 +59,20 @@ def issue_session(db: Session, role: str, subject_id: int) -> str:
     return token
 
 
+def client_ip(request: Request) -> str:
+    """The caller's address for rate limits. X-Forwarded-For is read from the right: only what our own host added there
+    can be trusted, the rest is whatever the caller typed."""
+    s = get_settings()
+    peer = request.client.host if request.client else ""
+    if s.client_ip_header:
+        return (request.headers.get(s.client_ip_header) or peer).strip()[:45]
+    if s.trusted_proxies > 0:
+        hops = [h.strip() for h in ",".join(request.headers.getlist("x-forwarded-for")).split(",") if h.strip()]
+        if len(hops) >= s.trusted_proxies:
+            return hops[-s.trusted_proxies][:45]
+    return peer
+
+
 @dataclass
 class Principal:
     role: str  # customer | partner | admin

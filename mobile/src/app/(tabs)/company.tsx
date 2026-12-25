@@ -3,13 +3,16 @@ import { useCallback, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
 import { api, sar } from "../../lib/api";
 import { Button, C, Card, Chip, ErrorText, Input, Loading, T, Title } from "../../components/ui";
+import { useAuth } from "../../lib/auth";
 import { MaintenanceView, type Summary } from "../maintenance";
+import { confirmThen } from "./account";
 
 type Dash = {
   company: { name: string; billing: string; approval_limit: number; monthly_budget: number; annual_budget: number; credit_limit: number };
   me: { role: string }; spend: { month: number; year: number }; wallet: number; maintenance: Summary;
   pending_approvals: { order_id: number; title: string; total: number; car: string; by: string }[];
   members: { id: number; name: string; phone: string; role: string }[];
+  invites?: { id: number; phone: string }[];
 };
 
 function Budget({ label, used, budget }: { label: string; used: number; budget: number }) {
@@ -31,7 +34,9 @@ function Budget({ label, used, budget }: { label: string; used: number; budget: 
 /** ترباس للشركات: the fleet dashboard. */
 export default function Company() {
   const [d, setD] = useState<Dash | null>(null);
+  const { refresh } = useAuth();
   const [err, setErr] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
   const [edit, setEdit] = useState(false);
   const [form, setForm] = useState({ approval_limit: "", monthly_budget: "", annual_budget: "" });
   const [member, setMember] = useState({ phone: "", name: "" });
@@ -93,17 +98,29 @@ export default function Company() {
             <Text style={{ color: C.danger }} onPress={() => act(() => api(`/company/members/${m.id}`, { method: "DELETE" }))}>إزالة</Text>}
         </View>
       ))}
+      {(d.invites ?? []).map((m) => (
+        <View key={m.id} style={{ flexDirection: "row-reverse", justifyContent: "space-between", paddingVertical: 6 }}>
+          <T muted>{m.phone} · تنتظر موافقته</T>
+          <Text style={{ color: C.danger }} onPress={() => act(() => api(`/company/members/${m.id}`, { method: "DELETE" }))}>إلغاء الدعوة</Text>
+        </View>
+      ))}
       {manager && (
         <Card>
           <T bold>أضف موظف أو سواق</T>
           <Input placeholder="رقم الجوال" keyboardType="phone-pad" value={member.phone} onChangeText={(v) => setMember({ ...member, phone: v })} />
           <Input placeholder="الاسم" value={member.name} onChangeText={(v) => setMember({ ...member, name: v })} />
-          <T muted>يدخل برقمه ويشوف سيارات الشركة ويطلب لها.</T>
+          <T muted>يدخل برقمه ويشوف سيارات الشركة ويطلب لها. لو عنده حساب بترباس من قبل، توصله دعوة ويوافق عليها من الرئيسية.</T>
+          {!!msg && <T bold>{msg}</T>}
           <Button title="أضف" disabled={member.phone.length < 9} onPress={() => act(async () => {
-            await api("/company/members", { body: member }); setMember({ phone: "", name: "" });
+            const r = await api<{ invited?: boolean }>("/company/members", { body: member }); setMember({ phone: "", name: "" });
+            setMsg(r.invited ? "أرسلنا له دعوة، وينضم أول ما يوافق." : "انضاف، ويقدر يدخل برقمه.");
           })} />
         </Card>
       )}
+      <Button kind="ghost" title="اطلع من الشركة" onPress={() => confirmThen("الخروج من الشركة", "ترجع لحسابك الشخصي بسياراتك ومحفظتك. متأكد؟", "اطلع", async () => {
+        setErr(null);
+        try { await api("/me/company/leave", { method: "POST" }); await refresh(); router.replace("/"); } catch (e: any) { setErr(e.message); }
+      })} />
     </ScrollView>
   );
 }

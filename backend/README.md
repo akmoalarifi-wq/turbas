@@ -9,7 +9,7 @@ This folder lives on the `terbas-v2` branch and does not touch the current site 
 - Every endpoint checks the caller's role and ownership (orders, chat, cars, points, partner prices/products).
 - Customers never see a partner's name or phone; only its code, area, Google rating and in-app rating. The map location shows after the partner confirms.
 - Chat masks phone numbers and links.
-- Points: 10 SAR = 1 point, earned only when an order is delivered AND paid. Tiers by 12-month spend: normal, silver (3,000+, +10%), platinum (10,000+, +20%). Rewards are labor-only, priced per car brand, redeemable at any workshop; Terbas pays the workshop 50%. Points come back if the order is cancelled.
+- Points: 1 per SAR at workshops, 1 per 2.5 SAR at shops, earned only when an order is delivered AND paid; they expire two years after they were earned (cancelling a redemption doesn't renew them). Tiers by 12-month spend: normal, silver (3,000+, +10%), platinum (10,000+, +20%). Rewards are labor-only, priced per car brand, redeemable at any workshop; the shared loyalty fund pays the workshop 50%. Points come back if the order is cancelled.
 - Reviews on 3 axes after delivery and payment; a separate warranty review opens when the warranty ends.
 - In-app account deletion (Apple requirement, PDPL).
 - CORS allow-list, security headers, no API docs in production, secrets only from environment.
@@ -39,8 +39,20 @@ pytest -q
 
 ## Before launch: wallets and SAMA
 
-Prepaid wallets (companies and individuals) hold customers' money that can only be spent on Terbas (closed loop,
-no cash-out). Holding prepaid balances may need a review by SAMA (Saudi Central Bank) before launch, depending on the
+Prepaid wallets (companies and individuals) hold customers' money. The cash part can be withdrawn, the gift part can
+only be spent on orders. Holding prepaid balances may need a review by SAMA (Saudi Central Bank) before launch, depending on the
 amounts and how top-ups are collected. Get advice before turning wallets on in production. Top-up bonuses are paid
 from Terbas's commission, never from the loyalty fund. SADAD bills need a payment provider that issues them; until then
 top-ups are confirmed by hand in the admin panel after the money arrives.
+
+
+## Rules that keep the money right (review of Dec 25 2026, tests in tests/test_review.py)
+
+- Every change to an order locks its row first (`_load(..., change=True)`). Locks go order, user, company, product.
+- An order is paid from the wallet it was made with (`order_wallet`), whatever company the person joins or leaves later.
+- Every cancellation goes through `undo_order`: money, points and stock go back once.
+- Commission follows the product sold (its kind and grade), not the kind of shop.
+- Joining a company needs the person's yes when they already use Terbas; they can leave any time.
+- A no-show can be recorded 24 hours after accepting (`TERBAS_NO_SHOW_WAIT_HOURS`) and never on an order with delivery or towing.
+- In production set `TERBAS_CLIENT_IP_HEADER` or `TERBAS_TRUSTED_PROXIES`, or the server won't start: the per-address sign-in
+  limit depends on it.

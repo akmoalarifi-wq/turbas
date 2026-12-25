@@ -29,8 +29,14 @@ export function Button({ title, onPress, kind = "primary", busy, disabled }:
     </Pressable>
   );
 }
+/** Phones set to Arabic type ١٢٣ and "٫" for the decimal point; numbers need 123 and ".". */
+export const latinDigits = (t: string) => t.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+  .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0)).replace(/٫/g, ".");
+const NUMBER_PADS = ["number-pad", "decimal-pad", "numeric", "phone-pad"];
 export function Input(props: TextInputProps) {
-  return <TextInput placeholderTextColor={C.muted} {...props} style={[s.input, props.style]} />;
+  const numeric = NUMBER_PADS.includes(props.keyboardType ?? "");
+  return <TextInput placeholderTextColor={C.muted} {...props} style={[s.input, props.style]}
+    onChangeText={numeric ? (t) => props.onChangeText?.(latinDigits(t)) : props.onChangeText} />;
 }
 export function Chip({ label, on, onPress }: { label: string; on?: boolean; onPress: () => void }) {
   return (

@@ -467,6 +467,7 @@ on("GET", "/products", ({ q }) => {
   }));
   return sortRows(rows, q.sort).slice(0, 50);
 });
+on("GET", "/products/:id", ({ p }) => { const x = byId("products", Number(p[0])); return x?.active ? { id: x.id, price: x.price, in_stock: x.stock > 0 } : fail(404, "المنتج غير متاح"); });
 on("GET", "/reference", () => db.reference);
 on("GET", "/car-groups", () => db.car_groups);
 on("GET", "/vehicles/brands", () => [...db.brands].sort((a: Any, b: Any) => a.sort - b.sort).map(({ id, name_ar, name_en, group }: Any) => ({ id, name_ar, name_en, group })));
@@ -615,6 +616,13 @@ on("DELETE", "/company/members/:id", ({ p }) => {
   Object.assign(u, { company_id: null, company_role: null });
   return { ok: true };
 });
+on("POST", "/me/company/leave", () => {
+  const { u, c } = member();
+  if (u.company_role === "manager" && !db.users.some((x: Any) => x !== u && x.company_id === c.id && x.company_role === "manager"))
+    fail(409, "أنت المسؤول الوحيد. عيّن مسؤول ثاني أول");
+  Object.assign(u, { company_id: null, company_role: null });
+  return { ok: true };
+});
 const pointValue = () => S.point_value;
 const redemptionPoints = (reward: Any, labor: number) => Math.max(reward.points_cost, Math.ceil((labor * S.redemption_share) / pointValue() - 1e-9));
 function rewardFor(sdId: number, brandId: number) {
@@ -690,7 +698,8 @@ on("POST", "/orders", ({ b }) => {
   }
   if (partner.kind === "workshop") { o.commission_rate = S.commission_workshop; o.loyalty_rate = S.loyalty_workshop; }
   else {
-    const genuine = partner.kind !== "parts" || (byId("products", o.product_id)?.grade ?? "").trim() === "أصلي";
+    const sold = byId("products", o.product_id);
+    const genuine = sold.kind !== "parts" || (sold.grade ?? "").trim() === "أصلي"; // by what is sold, not who sells it
     o.commission_rate = genuine ? S.commission_genuine : S.commission_parts_commercial;
     o.loyalty_rate = S.loyalty_shop;
   }
@@ -810,6 +819,7 @@ on("GET", "/orders/:id/invoice", ({ p }) => {
     if (o.product_id) lines.push({ title: o.title, qty: o.quantity, amount: o.parts_price - px });
     for (const a of addons) lines.push({ title: (a.kind === "parts" ? "قطعة: " : "شغل إضافي: ") + a.title, qty: 1, amount: a.price });
     if (o.delivery_fee) lines.push({ title: "توصيل", qty: 1, amount: o.delivery_fee });
+    if (o.tow_fee) lines.push({ title: "سطحة ذهاب ورجعة", qty: 1, amount: o.tow_fee });
     if (o.points_discount) lines.push({ title: "خصم نقاط الولاء", qty: 1, amount: -o.points_discount });
     const taxed = !!pt.vat_number, total = o.total, vat = taxed ? Math.round((total * 15 / 115) * 100) / 100 : 0;
     const when = new Date().toISOString().replace(/\.\d+Z$/, "Z");

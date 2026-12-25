@@ -99,7 +99,9 @@ def test_workshop_cannot_cancel_after_accepting(client):
     assert after is not None and (rating_before is None or after <= rating_before)
 
 
-def test_no_show_suspends_after_three(client):
+def test_no_show_suspends_after_three(client, monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "no_show_wait_hours", 0)
     cust = login(client, "0551237004")
     car = _car(client, cust)
     ws = login(client, WS["WR-1002"], role="partner")
