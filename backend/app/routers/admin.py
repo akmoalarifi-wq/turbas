@@ -1,4 +1,6 @@
 """Admin: partners, areas, rewards, promotions, every order and chat. Admin signs in by OTP like everyone."""
+import re
+import unicodedata
 from datetime import datetime
 from typing import Literal
 
@@ -10,11 +12,13 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import (
-    Area, CancelRequest, Company, Message, Order, Partner, PointsEntry, Product, Promotion, RateSetting, Redemption, Report, Reward,
-    ServiceDef, TopupRequest, User, WalletEntry, WarrantyReview, WithdrawRequest, utcnow,
+    Area, CancelRequest, Company, Message, Order, Partner, Promotion, RateSetting, Report, Reward, ServiceDef, TopupRequest, User, WalletEntry, WarrantyReview, WithdrawRequest, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
-from ..services import RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, wallet_balance, wallet_parts, wallet_refund
+from ..services import (
+    LOCK, RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, loyalty_fund, rates, topup_bonus_rate, undo_order,
+    wallet_balance,
+)
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -54,6 +58,7 @@ class PromotionIn(BaseModel):
 @router.get("/stats")
 def stats(db: Session = Depends(get_db)):
     paid = select(Order).where(Order.status == "delivered", Order.payment_status == "paid").subquery()
+    fund = loyalty_fund(db)
     return {
         "customers": db.scalar(select(func.count()).select_from(User).where(User.deleted_at.is_(None))),
         "partners": db.scalar(select(func.count()).select_from(Partner).where(Partner.active.is_(True))),
@@ -62,8 +67,8 @@ def stats(db: Session = Depends(get_db)):
         "sales": round(float(db.scalar(select(func.coalesce(func.sum(paid.c.total), 0)))), 2),
         "commission": round(float(db.scalar(select(func.coalesce(
             func.sum(paid.c.total * paid.c.commission_rate), 0)))), 2),
-        "points_payouts": round(float(db.scalar(select(func.coalesce(func.sum(Redemption.platform_payout), 0)))), 2),
-        "loyalty_fund": loyalty_fund(db),
+        "points_payouts": fund["payouts"],  # finished jobs only: a cancelled one is never paid out
+        "loyalty_fund": fund,
         "wallets": {"bonus_paid_by_terbas": round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
             WalletEntry.kind == "bonus")) or 0), 2),
             "bonus_forfeited": -round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
@@ -186,6 +191,14 @@ class TopupDecisionIn(BaseModel):
     bank_ref: str | None = Field(default=None, max_length=40)  # the transfer's reference as the bank statement shows it
 
 
+def _bank_ref(raw: str | None) -> str:
+    """One way to write each bank reference, so the same transfer typed with spaces, small letters or Arabic digits
+    is still recognised as the same transfer."""
+    t = unicodedata.normalize("NFKC", raw or "").upper()
+    t = "".join(str(unicodedata.digit(ch)) if unicodedata.category(ch) == "Nd" else ch for ch in t)
+    return re.sub(r"[\W_]+", "", t)
+
+
 @router.post("/topups/{topup_id}")
 def decide_topup(topup_id: int, body: TopupDecisionIn, db: Session = Depends(get_db)):
     """Confirm once the transfer is in the bank: adds the amount, plus the bonus paid from Terbas's commission."""
@@ -193,7 +206,7 @@ def decide_topup(topup_id: int, body: TopupDecisionIn, db: Session = Depends(get
     if not t or t.status != "pending":
         raise HTTPException(404, "ما فيه طلب ينتظر")  # a top-up can only be confirmed once
     if body.confirm:
-        ref = (body.bank_ref or "").strip()
+        ref = _bank_ref(body.bank_ref)
         if len(ref) < 4:
             raise HTTPException(422, "اكتب رقم العملية من كشف حسابك البنكي. لا تأكد من صورة إيصال")
         if db.scalar(select(TopupRequest.id).where(TopupRequest.reference == ref, TopupRequest.status == "confirmed")):
@@ -269,22 +282,17 @@ class DecisionIn(BaseModel):
 def decide_cancel(req_id: int, body: DecisionIn, db: Session = Depends(get_db)):
     """Approve: the order is cancelled and counts against the workshop's commitment. Reject: the job goes on."""
     r = db.get(CancelRequest, req_id)
+    o = r and db.get(Order, r.order_id, with_for_update=LOCK)
+    if r:
+        db.refresh(r)
     if not r or r.status != "pending":
         raise HTTPException(404, "ما فيه طلب ينتظر")
-    o = db.get(Order, r.order_id)
+    if body.approve and o.status not in ("pending_confirm", "confirmed", "in_progress"):
+        raise HTTPException(409, "الطلب خلص أو انلغى من قبل. ارفض طلب الإلغاء عشان يتقفل")
     r.status, r.decision_note, r.decided_at = ("approved" if body.approve else "rejected"), body.note.strip(), utcnow()
-    if body.approve and o.status in ("pending_confirm", "confirmed", "in_progress"):
+    if body.approve:
         o.status, o.cancelled_by, o.cancel_reason = "cancelled", "partner", "ألغته الورشة بموافقة ترباس: " + r.reason[:150]
-        if o.product_id:
-            pr = db.get(Product, o.product_id)
-            if pr:
-                pr.stock += o.quantity
-        red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
-        if red:
-            db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
-        wallet_refund(db, o)
-        if o.payment_status == "paid":
-            o.payment_status = "refund_pending"
+        undo_order(db, o)
     db.commit()
     return {"ok": True}
 

@@ -8,8 +8,8 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import Category, Offer, Order, Partner, Product, Redemption, ServiceDef, VehicleBrand, VehicleModel
-from ..security import Principal, require_partner
-from ..services import partner_ratings
+from ..security import Principal, normalize_phone, require_partner
+from ..services import mask_contacts, partner_ratings
 from ..storage import MAX_BYTES, get_storage, sniff
 
 router = APIRouter(prefix="/partner", tags=["partner"])
@@ -51,6 +51,20 @@ class ProductIn(BaseModel):
     active: bool = True
 
 
+def _clean(data: dict) -> dict:
+    """What customers read can't carry a phone number or a link. Part numbers stay unless they're really a mobile."""
+    for k, limit in (("includes", None), ("excludes", None), ("name", 120), ("brand", 60), ("grade", 30)):
+        if data.get(k):
+            data[k] = mask_contacts(data[k], limit)
+    if data.get("part_number"):
+        try:
+            normalize_phone(data["part_number"])
+            data["part_number"] = ""
+        except ValueError:
+            pass
+    return data
+
+
 def _me(db: Session, p: Principal) -> Partner:
     return db.get(Partner, p.id)
 
@@ -79,7 +93,7 @@ def add_offer(body: OfferIn, p: Principal = Depends(require_partner), db: Sessio
         raise HTTPException(403, "الخدمات للورش فقط")
     if not db.get(ServiceDef, body.service_def_id):
         raise HTTPException(422, "الخدمة غير موجودة")
-    o = Offer(partner_id=p.id, **body.model_dump())
+    o = Offer(partner_id=p.id, **_clean(body.model_dump()))
     db.add(o)
     db.commit()
     return {"id": o.id}
@@ -98,7 +112,8 @@ def edit_offer(offer_id: int, body: OfferIn, p: Principal = Depends(require_part
     o = _own_offer(db, p, offer_id)
     if not db.get(ServiceDef, body.service_def_id):
         raise HTTPException(422, "الخدمة غير موجودة")
-    for k, v in body.model_dump().items():
+    # only what was sent: a screen that doesn't show "fits which car" must not wipe it
+    for k, v in _clean(body.model_dump(exclude_unset=True)).items():
         setattr(o, k, v)
     db.commit()
     return {"ok": True}
@@ -123,7 +138,7 @@ def my_products(p: Principal = Depends(require_partner), db: Session = Depends(g
 def add_product(body: ProductIn, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
     if _me(db, p).kind == "workshop":
         raise HTTPException(403, "المنتجات للمحلات فقط")
-    x = Product(partner_id=p.id, **body.model_dump())
+    x = Product(partner_id=p.id, **_clean(body.model_dump()))
     db.add(x)
     db.commit()
     return {"id": x.id}
@@ -148,7 +163,8 @@ def get_product(product_id: int, p: Principal = Depends(require_partner), db: Se
 def edit_product(product_id: int, body: ProductIn, p: Principal = Depends(require_partner),
                  db: Session = Depends(get_db)):
     x = _own_product(db, p, product_id)
-    for k, v in body.model_dump().items():
+    # only what was sent: a screen that doesn't show "fits which car" must not wipe it
+    for k, v in _clean(body.model_dump(exclude_unset=True)).items():
         setattr(x, k, v)
     db.commit()
     return {"ok": True}

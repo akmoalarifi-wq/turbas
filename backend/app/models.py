@@ -57,6 +57,9 @@ class User(Base):
     suspended_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # repeated no-shows
     company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, index=True)
     company_role: Mapped[str] = mapped_column(String(10), default="")  # manager | member
+    # a company asked them to join; nothing changes until they accept
+    company_invite_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True)
+    company_invite_role: Mapped[str] = mapped_column(String(10), default="", server_default="")
 
     cars: Mapped[list["Car"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 

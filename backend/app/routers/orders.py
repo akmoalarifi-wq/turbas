@@ -1,6 +1,5 @@
 """Orders, in-app chat and reviews. Every route checks that the caller owns the order."""
-import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile
@@ -19,12 +18,17 @@ from ..invoices import invoice_out, issue_invoice
 from ..storage import MAX_BYTES, get_storage, sniff
 from ..security import Principal, current_principal, require_customer, require_partner
 from ..services import (
-    apply_no_show_rule, award_points_if_due, best_offer_for_car, car_owner_ok, car_summary, company_spend,
-    partner_ratings, wallet_charge, wallet_refund, mask_contacts, order_rates,
+    LOCK, apply_no_show_rule, award_points_if_due, best_offer_for_car, car_owner_ok, car_summary, company_spend, lock_wallet,
+    partner_ratings, undo_order, wallet_charge, mask_contacts, order_rates,
     points_balance, redemption_points, reward_for,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
+
+
+def _utc(at: datetime | None) -> datetime | None:
+    """Times are kept in UTC without a zone; "10:00+03:00" from a phone is 07:00."""
+    return at.astimezone(timezone.utc).replace(tzinfo=None) if at and at.tzinfo else at
 
 
 class OrderIn(BaseModel):
@@ -41,6 +45,7 @@ class OrderIn(BaseModel):
     # mada, Apple Pay and STC Pay go through one payment provider once it's contracted
     payment_method: Literal["cash", "mada", "apple_pay", "stc_pay", "tamara", "tabby", "wallet", "company"] = "cash"
     use_points: bool = False
+    expected_total: float | None = None  # the total the customer saw; if the price changed since, they're asked again
     appointment_at: datetime | None = None
     delivery_address: str = Field(default="", max_length=300)
     note: str = Field(default="", max_length=500)  # what the customer sees or hears, e.g. "صوت طقطقة من الأمام"
@@ -94,14 +99,34 @@ def _best_workshop(db: Session, service_def_id: int, car: Car, area_id: int | No
     return best[1]
 
 
-def _load(db: Session, order_id: int, p: Principal) -> Order:
-    o = db.get(Order, order_id)
-    ok = o and ((p.role == "customer" and (o.user_id == p.id or _same_company(db, o, p.id))) or
+def _load(db: Session, order_id: int, p: Principal, change: bool = False) -> Order:
+    """The order, if this person may see it. change=True: they're about to change it, so the row is locked (two requests
+    at once go one after the other, the second seeing what the first did), and in a company only the person who made the
+    order or a manager may do it."""
+    o = db.get(Order, order_id, populate_existing=True, with_for_update=LOCK) if change else db.get(Order, order_id)
+    # a company's order belongs to the company: someone who left it no longer has it
+    ok = o and ((p.role == "customer" and (_same_company(db, o, p.id) if o.company_id else o.user_id == p.id)) or
                 (p.role == "partner" and o.partner_id == p.id and o.approval not in ("pending", "rejected"))
                 or p.role == "admin")
     if not ok:
         raise HTTPException(404, "الطلب غير موجود")
+    if change and p.role == "customer" and o.user_id != p.id and db.get(User, p.id).company_role != "manager":
+        raise HTTPException(403, "هذا طلب زميلك. يغيّره هو أو مسؤول الشركة")
     return o
+
+
+def _mine(db: Session, user_id: int):
+    """A customer's orders: their own, plus the company's while they're in one."""
+    own = (Order.user_id == user_id) & Order.company_id.is_(None)
+    u = db.get(User, user_id)
+    return own | (Order.company_id == u.company_id) if u.company_id else own
+
+
+def _over_limits(db: Session, company: Company, order_total: float, adding: float) -> bool:
+    """Needs the manager: the order passes their limit, or this spending passes the month's budget."""
+    month = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return bool(order_total > company.approval_limit or
+                (company.monthly_budget and company_spend(db, company.id, month) + adding > company.monthly_budget))
 
 
 def _view(db: Session, o: Order, role: str) -> dict:
@@ -176,7 +201,8 @@ def _warranty_review_open(db: Session, o: Order) -> bool:
 def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(require_customer),
                  db: Session = Depends(get_db)):
     s = get_settings()
-    user = db.get(User, p.id)
+    # one order at a time per person, so the same points or open-order slot can't be used twice
+    user = db.get(User, p.id, populate_existing=True, with_for_update=LOCK)
     if user.suspended_until and user.suspended_until > utcnow():
         raise HTTPException(403, f"حسابك موقوف عن الطلبات لين {user.suspended_until:%Y-%m-%d} بسبب عدم الحضور أكثر من مرة. "
                                  "لو فيه خطأ كلم الدعم الفني من حسابك.")
@@ -190,6 +216,8 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         body.payment_method = "company"
     elif body.payment_method == "company":
         raise HTTPException(422, "الدفع بحساب الشركة لموظفي الشركات")
+    if company:
+        lock_wallet(db, "company", company.id)  # before the product's lock, same order everywhere
     if body.auto_pick and not body.offer_id and not body.product_id:
         body.offer_id = _best_workshop(db, body.service_def_id, car, body.area_id)
     open_count = db.scalar(select(func.count()).select_from(Order).where(
@@ -198,12 +226,12 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         raise HTTPException(429, "عندك طلبات مفتوحة كثير، أنهِ بعضها أول")
     o = Order(user_id=p.id, car_id=car.id, car_summary=car_summary(db, car), quantity=body.quantity,
               delivery_option=body.delivery_option, payment_method=body.payment_method,
-              appointment_at=body.appointment_at, labor_price=0.0, parts_price=0.0, delivery_fee=0.0,
+              appointment_at=_utc(body.appointment_at), labor_price=0.0, parts_price=0.0, delivery_fee=0.0,
               points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid",
-              delivery_address=mask_contacts(body.delivery_address.strip()) if body.delivery_option != "pickup" else "",
-              customer_note=mask_contacts(body.note.strip()), company_id=company.id if company else None,
+              delivery_address=mask_contacts(body.delivery_address.strip(), 300) if body.delivery_option != "pickup" else "",
+              customer_note=mask_contacts(body.note.strip(), 500), company_id=company.id if company else None,
               tow=body.tow, tow_fee=get_settings().tow_fee if body.tow else 0.0,
-              tow_address=mask_contacts(body.tow_address.strip()) if body.tow else "")
+              tow_address=mask_contacts(body.tow_address.strip(), 300) if body.tow else "")
     redemption = None
     if body.offer_id:
         picked = db.get(Offer, body.offer_id)
@@ -228,7 +256,7 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
             o.points_discount = off.price
             redemption = (reward, off.price * s.redemption_platform_share, cost)
     else:
-        pr = db.get(Product, body.product_id)
+        pr = db.get(Product, body.product_id, populate_existing=True, with_for_update=LOCK)  # the last piece sells once
         partner = pr and db.get(Partner, pr.partner_id)
         if not pr or not pr.active or not partner or not partner.active:
             raise HTTPException(404, "المنتج غير متاح")
@@ -242,16 +270,14 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
                           "to_customer": s.delivery_fee_to_customer}[body.delivery_option]
     o.commission_rate, o.loyalty_rate = order_rates(db, partner.kind, pr if body.product_id else None)
     o.total = round(o.labor_price + o.parts_price + o.delivery_fee + o.tow_fee - o.points_discount, 2)
-    if company and user.company_role != "manager":
-        # above the manager's limit or past this month's budget: the manager approves first
-        month = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        over_budget = company.monthly_budget and company_spend(db, company.id, month) + o.total > company.monthly_budget
-        if o.total > company.approval_limit or over_budget:
-            o.approval = "pending"
+    if body.expected_total is not None and abs(body.expected_total - o.total) > 0.011:
+        raise HTTPException(409, f"السعر تغيّر، والإجمالي الحين {o.total:.2f} ريال. ارجع وافتح السعر من جديد لو يناسبك")
+    if company and user.company_role != "manager" and _over_limits(db, company, o.total, o.total):
+        o.approval = "pending"  # the manager approves first
     db.add(o)
     db.flush()
     if o.payment_method in ("wallet", "company"):
-        wallet_charge(db, p.id, o.total, o.id, o.title)
+        wallet_charge(db, o, o.total, o.title)
     if redemption:
         reward, payout, cost = redemption
         db.add(PointsEntry(user_id=p.id, points=-cost, kind="spend", reason="استبدال نقاط", order_id=o.id))
@@ -267,8 +293,7 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
 def list_orders(p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     q = select(Order).order_by(Order.id.desc()).limit(100)
     if p.role == "customer":
-        u = db.get(User, p.id)
-        q = q.where(Order.company_id == u.company_id) if u.company_id else q.where(Order.user_id == p.id)
+        q = q.where(_mine(db, p.id))
     elif p.role == "partner":
         q = q.where(Order.partner_id == p.id, Order.approval.not_in(("pending", "rejected")))
     return [_view(db, o, p.role) for o in db.scalars(q)]
@@ -279,8 +304,7 @@ def conversations(p: Principal = Depends(current_principal), db: Session = Depen
     """One row per order for the chats tab: who it's with and the last message, newest first."""
     q = select(Order).order_by(Order.id.desc()).limit(100)
     if p.role == "customer":
-        u = db.get(User, p.id)
-        q = q.where(Order.company_id == u.company_id) if u.company_id else q.where(Order.user_id == p.id)
+        q = q.where(_mine(db, p.id))
     else:
         q = q.where(Order.partner_id == p.id, Order.approval.not_in(("pending", "rejected")))
     rows = []
@@ -317,7 +341,7 @@ class StepIn(BaseModel):
 
 def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "StepIn | None",
                   bg: BackgroundTasks) -> dict:
-    o = _load(db, order_id, p)
+    o = _load(db, order_id, p, change=True)
     allowed_from, to = TRANSITIONS[action]
     if o.status not in allowed_from:
         raise HTTPException(409, "ما يمديك تسوي هالخطوة الحين")
@@ -327,11 +351,11 @@ def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "
     if action == "confirm":
         o.confirmed_at = utcnow()
         if body and body.appointment_at:
-            o.appointment_at = body.appointment_at
+            o.appointment_at = _utc(body.appointment_at)
     if to == "delivered":
         o.delivered_at = utcnow()
-        if o.payment_method in ("wallet", "company"):
-            o.payment_status = "paid"  # already taken from the wallet / company account
+        if o.payment_method in ("wallet", "company") or o.total <= 0:
+            o.payment_status = "paid"  # already taken from the wallet / company account, or covered by points
         award_points_if_due(db, o)
     db.commit()
     _notify(bg, db, "customer", o.user_id, STATUS_AR[to], o.title, o.id)
@@ -362,7 +386,7 @@ def cash_received(order_id: int, p: Principal = Depends(current_principal), db: 
     """Cash orders: the partner (or admin) records payment. Card/BNPL will come from the gateway webhook."""
     if p.role not in ("partner", "admin"):
         raise HTTPException(403, "غير مصرح")
-    o = _load(db, order_id, p)
+    o = _load(db, order_id, p, change=True)
     if o.payment_method != "cash" or o.status == "cancelled":
         raise HTTPException(409, "هذا الطلب ما يندفع كاش")
     o.payment_status = "paid"
@@ -378,23 +402,13 @@ class CancelIn(BaseModel):
 @router.post("/{order_id}/cancel")
 def cancel(order_id: int, body: CancelIn, p: Principal = Depends(current_principal),
            db: Session = Depends(get_db)):
-    o = _load(db, order_id, p)
+    o = _load(db, order_id, p, change=True)
     if p.role == "partner" and o.status != "pending_confirm":
         raise HTTPException(409, "بعد ما قبلت الطلب ما تقدر تلغيه بنفسك. ارفع طلب إلغاء وفريق ترباس يراجعه")
     if o.status not in ("pending_confirm", "confirmed"):
         raise HTTPException(409, "ما يمديك تلغي بعد ما بدأ الشغل، كلم الورشة بالمحادثة")
-    o.status, o.cancelled_by, o.cancel_reason = "cancelled", p.role, body.reason.strip()
-    if o.product_id:
-        pr = db.get(Product, o.product_id)
-        if pr:
-            pr.stock += o.quantity
-    red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
-    if red:
-        db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
-    if o.payment_method in ("wallet", "company"):
-        wallet_refund(db, o)
-    elif o.payment_status == "paid":
-        o.payment_status = "refund_pending"
+    o.status, o.cancelled_by, o.cancel_reason = "cancelled", p.role, mask_contacts(body.reason.strip(), 200)
+    undo_order(db, o)
     db.commit()
     return _view(db, o, p.role)
 
@@ -403,10 +417,10 @@ def cancel(order_id: int, body: CancelIn, p: Principal = Depends(current_princip
 @router.post("/{order_id}/approval/{decision}")
 def decide_approval(order_id: int, decision: Literal["approve", "reject"], bg: BackgroundTasks,
                     p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
-    o = _load(db, order_id, p)
+    o = _load(db, order_id, p, change=True)
     if db.get(User, p.id).company_role != "manager" or not _same_company(db, o, p.id):
         raise HTTPException(403, "الموافقة لمسؤول الشركة")
-    if o.approval != "pending":
+    if o.approval != "pending" or o.status != "pending_confirm":
         raise HTTPException(409, "الطلب ما ينتظر موافقة")
     if decision == "approve":
         o.approval = "approved"
@@ -414,7 +428,7 @@ def decide_approval(order_id: int, decision: Literal["approve", "reject"], bg: B
         _notify(bg, db, "partner", o.partner_id, "طلب جديد", f"#{o.id} · {o.title}", o.id)
     else:
         o.approval, o.status, o.cancelled_by, o.cancel_reason = "rejected", "cancelled", "customer", "رفضه مسؤول الشركة"
-        wallet_refund(db, o)
+        undo_order(db, o)
         db.commit()
     return _view(db, o, "customer")
 
@@ -428,12 +442,12 @@ class CancelRequestIn(BaseModel):
 def cancel_request(order_id: int, body: CancelRequestIn, p: Principal = Depends(require_partner),
                    db: Session = Depends(get_db)):
     """The workshop asks Terbas to cancel an accepted order. The customer isn't dropped without a review."""
-    o = _load(db, order_id, p)
+    o = _load(db, order_id, p, change=True)
     if o.status not in ("confirmed", "in_progress"):
         raise HTTPException(409, "الطلب مو بحالة تحتاج طلب إلغاء")
     if db.scalar(select(CancelRequest.id).where(CancelRequest.order_id == o.id, CancelRequest.status == "pending")):
         raise HTTPException(409, "فيه طلب إلغاء ينتظر المراجعة")
-    db.add(CancelRequest(order_id=o.id, partner_id=p.id, reason=mask_contacts(body.reason.strip())))
+    db.add(CancelRequest(order_id=o.id, partner_id=p.id, reason=mask_contacts(body.reason.strip(), 500)))
     db.commit()
     return _view(db, o, "partner")
 
@@ -441,17 +455,20 @@ def cancel_request(order_id: int, body: CancelRequestIn, p: Principal = Depends(
 @router.post("/{order_id}/no-show")
 def mark_no_show(order_id: int, bg: BackgroundTasks, p: Principal = Depends(require_partner),
                  db: Session = Depends(get_db)):
-    """The customer never came. Counts on the customer; repeated no-shows pause their ordering."""
-    o = _load(db, order_id, p)
+    """The customer never came. Counts on the customer; repeated no-shows pause their ordering. So it can't be used
+    minutes after accepting to drop an order without the cancel request, which would count on the workshop."""
+    o = _load(db, order_id, p, change=True)
     if o.status != "confirmed":
         raise HTTPException(409, "عدم الحضور يكون لطلب مقبول وما بدأ شغله")
     if o.appointment_at and utcnow() < o.appointment_at:
         raise HTTPException(409, "ما جا موعده للحين")
+    if o.delivery_option != "pickup" or o.tow:
+        raise HTTPException(409, "هالطلب فيه توصيل، والعميل ما عليه يحضر. لو تبي تلغيه ارفع طلب إلغاء")
+    wait = get_settings().no_show_wait_hours
+    if o.confirmed_at and utcnow() < o.confirmed_at + timedelta(hours=wait):
+        raise HTTPException(409, f"تقدر تسجل عدم الحضور بعد {wait:g} ساعة من قبول الطلب. لو تبي تلغيه الحين ارفع طلب إلغاء")
     o.status, o.cancelled_by, o.no_show, o.cancel_reason = "cancelled", "partner", True, "العميل ما حضر"
-    wallet_refund(db, o)
-    red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
-    if red:
-        db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+    undo_order(db, o)
     db.flush()
     apply_no_show_rule(db, db.get(User, o.user_id))
     db.commit()
@@ -502,6 +519,8 @@ async def add_photo(order_id: int, kind: Literal["old_before", "old_after", "new
         raise HTTPException(415, "الصورة لازم تكون JPG أو PNG أو WEBP")
     st = get_storage()
     old = db.scalar(select(OrderPhoto).where(OrderPhoto.order_id == o.id, OrderPhoto.kind == kind))
+    if old and o.status == "delivered":
+        raise HTTPException(409, "الطلب تسلّم، وصوره محفوظة للضمان وما تتغير")
     if old:
         db.delete(old)
     db.add(OrderPhoto(order_id=o.id, kind=kind, image_key=st.put(data, ext)))
@@ -527,6 +546,10 @@ def send_message(order_id: int, body: MessageIn, bg: BackgroundTasks, p: Princip
     o = _load(db, order_id, p)
     if o.status == "cancelled":
         raise HTTPException(409, "الطلب ملغي")
+    recent = db.scalar(select(func.count()).select_from(Message).where(
+        Message.order_id == o.id, Message.sender_role == p.role, Message.created_at > utcnow() - timedelta(minutes=1)))
+    if recent >= 20:
+        raise HTTPException(429, "أرسلت رسائل كثير، انتظر شوي")
     m = Message(order_id=o.id, sender_role=p.role, body=mask_contacts(body.body.strip()))
     db.add(m)
     db.commit()
@@ -548,7 +571,7 @@ class ReviewIn(BaseModel):
 @router.post("/{order_id}/review", status_code=201)
 def review(order_id: int, body: ReviewIn, p: Principal = Depends(require_customer),
            db: Session = Depends(get_db)):
-    o = _load(db, order_id, p)
+    o = _load(db, order_id, p, change=True)
     if o.status != "delivered" or o.payment_status != "paid":
         raise HTTPException(409, "التقييم يفتح بعد الدفع والتسليم")
     if db.scalar(select(Review.id).where(Review.order_id == o.id)):
@@ -574,7 +597,7 @@ class WarrantyReviewIn(BaseModel):
 @router.post("/{order_id}/warranty-review", status_code=201)
 def warranty_review(order_id: int, body: WarrantyReviewIn, p: Principal = Depends(require_customer),
                     db: Session = Depends(get_db)):
-    o = _load(db, order_id, p)
+    o = _load(db, order_id, p, change=True)
     if not _warranty_review_open(db, o):
         raise HTTPException(409, "تقييم الضمان يفتح بعد ما تخلص مدة الضمان")
     db.add(WarrantyReview(order_id=o.id, partner_id=o.partner_id, needed_warranty=body.needed_warranty,
@@ -603,7 +626,7 @@ def report(order_id: int, body: ReportIn, p: Principal = Depends(current_princip
 class AddonIn(BaseModel):
     kind: Literal["labor", "parts"]
     title: str = Field(min_length=2, max_length=120)
-    price: float = Field(gt=0, le=100_000)
+    price: float = Field(ge=0.01, le=100_000)
     reason: str = Field(default="", max_length=500)
 
 
@@ -614,14 +637,14 @@ def _recompute_total(o: Order) -> None:
 @router.post("/{order_id}/addons", status_code=201)
 def propose_addon(order_id: int, body: AddonIn, bg: BackgroundTasks, p: Principal = Depends(require_partner),
                   db: Session = Depends(get_db)):
-    o = _load(db, order_id, p)
+    o = _load(db, order_id, p, change=True)
     if o.status not in ("confirmed", "in_progress") or o.payment_status != "unpaid":
         raise HTTPException(409, "الإضافة تكون قبل التسليم والدفع")
     pending = db.scalar(select(func.count()).select_from(OrderAddon).where(
         OrderAddon.order_id == o.id, OrderAddon.status == "pending"))
     if pending >= 5:
         raise HTTPException(429, "فيه إضافات تنتظر رد العميل")
-    a = OrderAddon(order_id=o.id, kind=body.kind, title=mask_contacts(body.title.strip()), price=round(body.price, 2),
+    a = OrderAddon(order_id=o.id, kind=body.kind, title=mask_contacts(body.title.strip(), 120), price=round(body.price, 2),
                    reason=mask_contacts(body.reason.strip()))
     db.add(a)
     db.commit()
@@ -632,19 +655,18 @@ def propose_addon(order_id: int, body: AddonIn, bg: BackgroundTasks, p: Principa
 @router.post("/{order_id}/addons/{addon_id}/{decision}")
 def decide_addon(order_id: int, addon_id: int, decision: Literal["accept", "reject"], bg: BackgroundTasks,
                  p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
-    o = _load(db, order_id, p)
-    a = db.get(OrderAddon, addon_id)
+    o = _load(db, order_id, p, change=True)
+    a = db.get(OrderAddon, addon_id, populate_existing=True)
     if not a or a.order_id != o.id:
         raise HTTPException(404, "غير موجود")
     if a.status != "pending" or o.status == "cancelled" or o.payment_status != "unpaid":
         raise HTTPException(409, "ما يمديك تغير هالإضافة الحين")
     if o.company_id and decision == "accept" and db.get(User, p.id).company_role != "manager":
-        co = db.get(Company, o.company_id)
-        if o.total + a.price > co.approval_limit:
-            raise HTTPException(403, "الإضافة تتعدى حد الموافقة، يوافق عليها مسؤول الشركة")
+        if _over_limits(db, db.get(Company, o.company_id), o.total + a.price, a.price):
+            raise HTTPException(403, "الإضافة تتعدى حد الموافقة أو ميزانية الشهر، يوافق عليها مسؤول الشركة")
     a.status, a.decided_at = ("accepted" if decision == "accept" else "rejected"), utcnow()
     if a.status == "accepted" and o.payment_method in ("wallet", "company"):
-        wallet_charge(db, p.id, a.price, o.id, "إضافة: " + a.title)
+        wallet_charge(db, o, a.price, "إضافة: " + a.title)
     if a.status == "accepted":
         if a.kind == "labor":
             o.labor_price = round(o.labor_price + a.price, 2)

@@ -1,6 +1,7 @@
 """Business rules shared by routers: tiers, points, ratings, partner views, chat masking."""
 import math
 import re
+import unicodedata
 from datetime import timedelta
 
 from sqlalchemy import case, func, select
@@ -13,11 +14,15 @@ from .models import (
 
 # ---------- tiers & points ----------
 
+LOCK = {"key_share": True}  # row lock for rows other tables point at (doesn't block inserting those)
+
+
 def annual_spend(db: Session, user_id: int, exclude_order_id: int | None = None) -> float:
+    """Their own spending; what they order for a company is the company's."""
     since = utcnow() - timedelta(days=365)
     q = select(func.coalesce(func.sum(Order.total), 0)).where(
         Order.user_id == user_id, Order.status == "delivered", Order.payment_status == "paid",
-        Order.delivered_at >= since,
+        Order.delivered_at >= since, Order.company_id.is_(None),
     )
     if exclude_order_id:
         q = q.where(Order.id != exclude_order_id)
@@ -33,6 +38,12 @@ def tier_for(spend: float) -> dict:
     return {"tier": "normal", "tier_name": "عادي", "bonus": 0.0, "next_at": s.tier_silver_min}
 
 
+def _points_used(rows) -> int:
+    """Points spent and not given back. A cancelled redemption un-spends the same old points, so booking and cancelling
+    can't turn points about to expire into new ones."""
+    return max(0, sum(-e.points for e in rows if e.points < 0) - sum(e.points for e in rows if e.kind == "refund"))
+
+
 def expire_points(db: Session, user_id: int) -> None:
     """Points expire two years after they're earned. Spending uses the oldest points first,
     so whatever is left of a lot older than two years is written off (it stays in the fund)."""
@@ -40,11 +51,11 @@ def expire_points(db: Session, user_id: int) -> None:
     s = get_settings()
     rows = db.scalars(select(PointsEntry).where(PointsEntry.user_id == user_id).order_by(PointsEntry.created_at,
                                                                                          PointsEntry.id)).all()
-    used = sum(-e.points for e in rows if e.points < 0)
+    used = _points_used(rows)
     cutoff = utcnow() - timedelta(days=s.points_expire_days)
     expired = 0
     for e in rows:
-        if e.points <= 0:
+        if e.points <= 0 or e.kind == "refund":
             continue
         take = min(used, e.points)
         used -= take
@@ -67,9 +78,9 @@ def next_expiry(db: Session, user_id: int) -> dict | None:
     s = get_settings()
     rows = db.scalars(select(PointsEntry).where(PointsEntry.user_id == user_id).order_by(PointsEntry.created_at,
                                                                                          PointsEntry.id)).all()
-    used = sum(-e.points for e in rows if e.points < 0)
+    used = _points_used(rows)
     for e in rows:
-        if e.points <= 0:
+        if e.points <= 0 or e.kind == "refund":
             continue
         take = min(used, e.points)
         used -= take
@@ -107,13 +118,20 @@ def rates(db: Session) -> dict[str, float]:
     return out
 
 
+def is_genuine(grade: str | None) -> bool:
+    """أصلي however it's typed: اصلي، أصلى..."""
+    g = re.sub("[أإآ]", "ا", (grade or "").strip()).replace("ى", "ي")
+    return g == "اصلي"
+
+
 def order_rates(db: Session, partner_kind: str, product=None) -> tuple[float, float]:
     """(Terbas commission, loyalty fund share) for a new order.
-    Workshops: 15% + 5%. Commercial parts: 10% + 2%. Genuine parts, tires, batteries, oils: 6% + 2%."""
+    Workshops: 15% + 5%. Commercial parts: 10% + 2%. Genuine parts, tires, batteries, oils: 6% + 2%.
+    Goes by what is sold, not by who sells it: a tire shop listing commercial parts pays the commercial rate."""
     r = rates(db)
     if partner_kind == "workshop":
         return r["commission_workshop"], r["loyalty_workshop"]
-    genuine = partner_kind != "parts" or (product is not None and (product.grade or "").strip() == "أصلي")
+    genuine = product is not None and (product.kind != "parts" or is_genuine(product.grade))
     return (r["commission_genuine"] if genuine else r["commission_parts_commercial"]), r["loyalty_shop"]
 
 
@@ -146,6 +164,14 @@ def award_points_if_due(db: Session, order: Order) -> int:
     if bonus > 0:
         db.add(PointsEntry(user_id=order.user_id, points=bonus, kind="bonus", reason="مكافأة الفئة", order_id=order.id))
     return base + bonus
+
+
+def take_points_back(db: Session, order: Order) -> None:
+    """The payment was returned after the order earned points: the points go back too."""
+    earned = int(db.scalar(select(func.coalesce(func.sum(PointsEntry.points), 0)).where(
+        PointsEntry.order_id == order.id, PointsEntry.kind.in_(("earn", "bonus", "revoke")))) or 0)
+    if earned > 0:
+        db.add(PointsEntry(user_id=order.user_id, points=-earned, kind="revoke", reason="رجع مبلغ الطلب", order_id=order.id))
 
 
 def reward_for(db: Session, service_def_id: int, brand_id: int) -> Reward | None:
@@ -212,15 +238,27 @@ def car_summary(db: Session, car: Car) -> str:
 
 
 # ---------- chat ----------
-_PHONE_RE = re.compile(r"(?:\+|00)?\s*(?:966|0)?\s*5(?:[\s\-]?\d){8}")
-_LINK_RE = re.compile(r"(?:https?://|wa\.me/|www\.)\S+", re.I)
+_SEP = r"[\s\-._*,،()|\u200b-\u200f\u2060\ufeff]{0,3}"  # what people put between digits to get a number through
+_DATE = r"(?!0?5[\-.]\d{1,2}[\-.](?:20)?\d{2}(?!\d))"  # 5-12-2026 isn't a phone number
+_PHONE_RE = re.compile(
+    rf"(?<!\d){_DATE}(?:(?:\+|00){_SEP})?(?:9{_SEP}6{_SEP}6{_SEP}0?|0){_SEP}5(?:{_SEP}\d){{8}}(?!\d)"  # 05..., 9665...
+    r"|(?<!\d)5\d{8}(?!\d)|(?<!\d)5\d[\s\-]\d{3}[\s\-]\d{4}(?!\d)"  # 5XXXXXXXX, 5X XXX XXXX
+    r"|(?<!\d)(?:9200\d{5}|800\d{7}|01[1-7]\d{7})(?!\d)")  # company numbers and landlines
+_LINK_RE = re.compile(
+    r"\S+@\S+\.\S+|(?:https?://|wa\.me|t\.me|www\.)\S*"
+    r"|(?<![\w.])[a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*\.(?:com|net|org|sa|me|io|co|app|link|store|shop)\b(?:/\S*)?", re.I)
 
 
-def mask_contacts(text: str) -> str:
-    """Hide phone numbers and links so customers and partners don't take the deal off the app."""
-    text = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
-    text = _PHONE_RE.sub("[رقم محجوب]", text)
-    return _LINK_RE.sub("[رابط محجوب]", text)
+def _latin_digits(text: str) -> str:
+    return "".join(str(unicodedata.digit(ch)) if ch.isdigit() and not ch.isascii() and unicodedata.category(ch) == "Nd" else ch
+                   for ch in text)
+
+
+def mask_contacts(text: str, limit: int | None = None) -> str:
+    """Hide phone numbers and links so customers and partners don't take the deal off the app.
+    limit: the column's size (hiding can make the text a little longer)."""
+    text = _LINK_RE.sub("[رابط محجوب]", _latin_digits(text))
+    return _PHONE_RE.sub("[رقم محجوب]", text)[:limit]
 
 
 # ---------- prices that depend on the car ----------
@@ -370,10 +408,17 @@ def wallet_owner(db: Session, user_id: int) -> tuple[str, int]:
     return ("company", u.company_id) if u and u.company_id else ("user", user_id)
 
 
+def order_wallet(o: Order) -> tuple[str, int]:
+    """Whose wallet an order is paid from. Fixed when it's made: joining or leaving a company later never moves an
+    order's cost from one wallet to another."""
+    return ("company", o.company_id) if o.company_id else ("user", o.user_id)
+
+
 def lock_wallet(db: Session, owner_type: str, owner_id: int) -> None:
-    """Row lock on the wallet's owner, so two orders or a withdrawal at the same moment can't both pass the balance check."""
+    """Row lock on the wallet's owner, so two orders or a withdrawal at the same moment can't both pass the balance check.
+    Locks are always taken in the same order (order, user, company, product), so two requests never wait on each other."""
     from .models import Company
-    db.get(Company if owner_type == "company" else User, owner_id, with_for_update=True)
+    db.get(Company if owner_type == "company" else User, owner_id, with_for_update=LOCK)
 
 
 def gift_owed(db: Session, owner_type: str, owner_id: int) -> tuple[float, float]:
@@ -407,14 +452,14 @@ def withdrawable(db: Session, owner_type: str, owner_id: int) -> float:
     return round(max(0.0, cash - gift_clawback_due(db, owner_type, owner_id)), 2)
 
 
-def wallet_charge(db: Session, user_id: int, amount: float, order_id: int, note: str) -> None:
+def wallet_charge(db: Session, order: Order, amount: float, note: str) -> None:
     """Take an order's cost from the wallet. Prepaid can't go below zero; a monthly company account can,
     down to its credit limit, and settles at month end."""
     from fastapi import HTTPException
     from .models import Company, WalletEntry
     if amount <= 0:
         return
-    otype, oid = wallet_owner(db, user_id)
+    otype, oid = order_wallet(order)
     lock_wallet(db, otype, oid)
     floor = 0.0
     if otype == "company":
@@ -431,7 +476,7 @@ def wallet_charge(db: Session, user_id: int, amount: float, order_id: int, note:
     for bucket, part in (("cash", from_cash), ("gift", from_gift)):
         if part > 0:
             db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-round(part, 2), kind="spend", bucket=bucket,
-                               order_id=order_id, note=note))
+                               order_id=order.id, note=note))
 
 
 def wallet_refund(db: Session, order: Order) -> None:
@@ -440,7 +485,8 @@ def wallet_refund(db: Session, order: Order) -> None:
     spent = db.scalars(select(WalletEntry).where(WalletEntry.order_id == order.id)).all()
     if not spent:
         return
-    otype, oid = spent[0].owner_type, spent[0].owner_id
+    otype, oid = order_wallet(order)
+    lock_wallet(db, otype, oid)
     for bucket in ("cash", "gift"):  # each part goes back where it came from: gift to gift, never to cash
         mine = [e for e in spent if e.bucket == bucket]
         net = -sum(e.amount for e in mine)
@@ -449,10 +495,14 @@ def wallet_refund(db: Session, order: Order) -> None:
         db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=round(net, 2), kind="refund", bucket=bucket,
                            order_id=order.id, note="إرجاع طلب ملغي"))
         # a withdrawal since this order ended the gift, so gift coming back now ends too
-        if bucket == "gift" and db.scalar(select(WithdrawRequest.id).where(
-                WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
-                WithdrawRequest.status.in_(("pending", "confirmed")),
-                WithdrawRequest.created_at >= min(e.created_at for e in mine)).limit(1)):
+        since = bucket == "gift" and db.scalars(select(WithdrawRequest).where(
+            WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
+            WithdrawRequest.status.in_(("pending", "confirmed")),
+            WithdrawRequest.created_at >= min(e.created_at for e in mine))).all()
+        if since:
+            waiting = next((w for w in since if w.status == "pending"), None)
+            if waiting:  # if that withdrawal is turned down, this gift comes back with the rest
+                waiting.gift_forfeited = round(waiting.gift_forfeited + net, 2)
             db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-round(net, 2), kind="forfeit", bucket="gift",
                                order_id=order.id, note="الهدية انتهت مع السحب"))
     db.flush()
@@ -462,6 +512,22 @@ def wallet_refund(db: Session, order: Order) -> None:
         over = round(taken - owed, 2)
         if over > 0:
             db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=over, kind="clawback", note="إرجاع خصم الهدية"))
+
+
+def undo_order(db: Session, o: Order) -> None:
+    """Everything a cancelled order gives back, whoever cancelled it: money, points and stock."""
+    from .models import Product, Redemption
+    if o.payment_method in ("wallet", "company"):
+        wallet_refund(db, o)
+    elif o.payment_status == "paid":
+        o.payment_status = "refund_pending"
+    red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
+    if red:
+        db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+    if o.product_id:
+        pr = db.get(Product, o.product_id, populate_existing=True, with_for_update=LOCK)
+        if pr:
+            pr.stock += o.quantity
 
 
 def company_spend(db: Session, company_id: int, since) -> float:
