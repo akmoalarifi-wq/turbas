@@ -127,6 +127,22 @@ def test_points_cannot_be_spent_twice_at_once(client):
 
 
 @pg_only
+def test_cancel_twice_at_once_returns_points_and_stock_once(client):
+    cust = login(client, "0551300007")
+    car = _car(client, cust)
+    _give_points(_uid(client, cust), 1500)
+    sid = next(s["id"] for s in client.get(f"{V}/services", params={"q": "فحمات أمامية"}).json())
+    off = next(o for o in client.get(f"{V}/offers", params={"service_def_id": sid}).json() if o["provider"]["code"] == "WR-1001")
+    pid, _ = _shop(client)
+    for _ in range(3):
+        a = client.post(f"{V}/orders", headers=cust, json={"offer_id": off["id"], "car_id": car, "use_points": True}).json()
+        b = client.post(f"{V}/orders", headers=cust, json={"product_id": pid, "car_id": car}).json()
+        for o in (a, b):
+            _race(lambda: client.post(f"{V}/orders/{o['id']}/cancel", headers=cust, json={}).status_code)
+        assert client.get(f"{V}/me/points", headers=cust).json()["balance"] == 1500 and _stock(pid) == 5
+
+
+@pg_only
 def test_last_piece_sold_once(client):
     pid, _ = _shop(client, stock=1)
     people = [login(client, f"055130010{i}") for i in range(6)]
