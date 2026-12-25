@@ -194,6 +194,15 @@ def products(
     return _sort_rows(out, sort)[:limit]
 
 
+@router.get("/products/{product_id}")
+def product_price(product_id: int, db: Session = Depends(get_db)):
+    """The price right now, for the order screen when it changed since the list was opened."""
+    x = db.get(Product, product_id)
+    if not x or not x.active or not db.get(Partner, x.partner_id).active:
+        raise HTTPException(404, "المنتج غير متاح")
+    return {"id": x.id, "price": x.price, "in_stock": x.stock > 0}
+
+
 @router.get("/reference")
 def reference():
     """Lists for filters and shop dashboards."""

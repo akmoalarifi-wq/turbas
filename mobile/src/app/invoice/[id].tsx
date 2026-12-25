@@ -1,7 +1,7 @@
 import { useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { ScrollView, Share, Text, View } from "react-native";
-import { api, sar } from "../../lib/api";
+import { api, localDate, localTime, sar } from "../../lib/api";
 import { Button, C, ErrorText, Loading, T } from "../../components/ui";
 import { QR } from "../../components/qr";
 
@@ -9,7 +9,7 @@ type Line = { title: string; qty: number; amount: number };
 type Invoice = { number: string; title: string; kind: string; seller_name: string; seller_vat: string; seller_cr: string;
   issued_at: string; order_id: number; car: string; payment_method: string; lines: Line[]; total_excl_vat: number;
   vat_rate: number; vat_amount: number; total: number; qr: string; platform: string };
-const PAY: Record<string, string> = { cash: "كاش", apple_pay: "Apple Pay", tamara: "تمارا", tabby: "تابي" };
+const PAY: Record<string, string> = { cash: "كاش", wallet: "المحفظة", company: "حساب الشركة", mada: "مدى", stc_pay: "STC Pay", apple_pay: "Apple Pay", tamara: "تمارا", tabby: "تابي" };
 
 function Row({ a, b, bold }: { a: string; b: string; bold?: boolean }) {
   return (
@@ -28,7 +28,7 @@ export default function InvoiceScreen() {
   useEffect(() => { api<Invoice>(`/orders/${id}/invoice`).then(setInv).catch((e) => setErr(e.message)); }, [id]);
   if (err) return <View style={{ padding: 16 }}><ErrorText msg={err} /></View>;
   if (!inv) return <Loading />;
-  const date = inv.issued_at.slice(0, 16).replace("T", " ");
+  const date = `${localDate(inv.issued_at)} ${localTime(inv.issued_at)}`;
   const share = () => Share.share({ message: [
     `${inv.title} رقم ${inv.number}`, `البائع: ${inv.seller_name}${inv.seller_vat ? ` · الرقم الضريبي ${inv.seller_vat}` : ""}`,
     `التاريخ: ${date}`, ...inv.lines.map((l) => `${l.title}: ${l.amount.toFixed(2)} ريال`),

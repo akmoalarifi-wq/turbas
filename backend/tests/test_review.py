@@ -184,10 +184,10 @@ def test_personal_order_never_charges_the_company(client):
     """Someone with an open personal order joins a company: extras on that order come from their own wallet, and
     cancelling it can't move the company's money into their pocket."""
     admin, mgr, driver = _setup_company(client)
-    _topup(client, admin, mgr, 10000, "CO-1")
+    _topup(client, admin, mgr, 10000, "CO-1001")
     me = login(client, "0551300010")
     car = _car(client, me)
-    _topup(client, admin, me, 100, "CO-2")
+    _topup(client, admin, me, 100, "CO-1002")
     o = _order(client, me, car, 50)
     ws = _ws(client)
     client.post(f"{V}/orders/{o['id']}/confirm", headers=ws)
@@ -325,9 +325,9 @@ def test_withdrawing_less_than_a_halala_is_refused(client):
 def test_gift_refunded_during_a_withdrawal_comes_back_if_its_rejected(client):
     admin, cust = _admin(client), login(client, "0551300025")
     car = _car(client, cust)
-    _topup(client, admin, cust, 500, "GF-1")
+    _topup(client, admin, cust, 500, "GF-1001")
     x = _order(client, cust, car, 510)  # 500 cash + 10 gift
-    _topup(client, admin, cust, 500, "GF-2")
+    _topup(client, admin, cust, 500, "GF-1002")
     client.post(f"{V}/me/wallet/withdraw-request", headers=cust, json={"amount": 500})
     client.post(f"{V}/orders/{x['id']}/cancel", headers=cust, json={})
     client.post(f"{V}/admin/withdrawals/{_withdraws(client, admin)[0]['id']}", headers=admin, json={"confirm": False})

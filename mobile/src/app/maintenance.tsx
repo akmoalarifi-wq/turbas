@@ -1,7 +1,7 @@
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
-import { api, sar } from "../lib/api";
+import { api, localDate, sar } from "../lib/api";
 import { C, Card, Loading, T, Title } from "../components/ui";
 
 export type Summary = { total: number; cars: { car_id: number; label: string; plate: string; total: number; count: number; last_at: string | null }[];
@@ -24,7 +24,7 @@ export function MaintenanceView({ m }: { m: Summary }) {
             <T bold>🚗 {c.label}{c.plate ? ` · ${c.plate}` : ""}</T>
             <T bold>{sar(c.total)}</T>
           </View>
-          <T muted>{c.count} صيانة{c.last_at ? ` · آخر وحدة ${c.last_at.slice(0, 10)}` : ""}</T>
+          <T muted>{c.count} صيانة{c.last_at ? ` · آخر وحدة ${localDate(c.last_at)}` : ""}</T>
         </Card>
       ))}
       {m.systems.length > 0 && <T bold>حسب القسم</T>}
@@ -44,7 +44,7 @@ export function MaintenanceView({ m }: { m: Summary }) {
           <View style={{ flexDirection: "row-reverse", justifyContent: "space-between" }}>
             <T bold>{t.title}</T><T>{sar(t.cost)}</T>
           </View>
-          <T muted>{t.at?.slice(0, 10)} · {t.system} · {label(t.car_id)}</T>
+          <T muted>{t.at && localDate(t.at)} · {t.system} · {label(t.car_id)}</T>
         </Card>
       ))}
       {m.timeline.length === 0 && <T muted>ما فيه صيانات مكتملة للحين. أول ما تخلص طلب يطلع هنا كم كلّف.</T>}

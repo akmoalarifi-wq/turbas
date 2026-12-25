@@ -271,7 +271,7 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
     o.commission_rate, o.loyalty_rate = order_rates(db, partner.kind, pr if body.product_id else None)
     o.total = round(o.labor_price + o.parts_price + o.delivery_fee + o.tow_fee - o.points_discount, 2)
     if body.expected_total is not None and abs(body.expected_total - o.total) > 0.011:
-        raise HTTPException(409, f"السعر تغيّر، والإجمالي الحين {o.total:.2f} ريال. ارجع وافتح السعر من جديد لو يناسبك")
+        raise HTTPException(409, f"السعر تغيّر، والإجمالي الحين {o.total:.2f} ريال. راجعه وأرسل مرة ثانية لو يناسبك")
     if company and user.company_role != "manager" and _over_limits(db, company, o.total, o.total):
         o.approval = "pending"  # the manager approves first
     db.add(o)

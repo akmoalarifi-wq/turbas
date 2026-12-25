@@ -40,8 +40,9 @@ export default function NewOrder() {
     api<{ id: number; label: string }[]>("/me/cars").then((cs) => { setCars(cs); setCarId(cs[0]?.id ?? null); });
   }, []);
   // a service's price depends on the car: fetch this workshop's price for the chosen car
-  useEffect(() => {
-    if (!carId || isProduct) return;
+  const loadPrice = () => {
+    if (isProduct) { api<{ price: number }>(`/products/${p.product_id}`).then((x) => setPrice(x.price)).catch(() => {}); return; }
+    if (!carId) return;
     setUsePoints(false);
     api<Reward[]>("/me/rewards", { query: { car_id: carId } }).then((rs) => setReward(rs.find((r) => r.service_name === p.title) ?? null));
     if (!p.service_def_id || !p.code) return;
@@ -51,7 +52,8 @@ export default function NewOrder() {
         setFits(!!mine);
         if (mine) { setPrice(mine.price); setOfferId(mine.id); }
       });
-  }, [carId]);
+  };
+  useEffect(loadPrice, [carId]);
 
   const fee = isProduct ? (DELIVERY.find((d) => d[0] === delivery)?.[2] ?? 0) : 0;
   const total = (usePoints ? 0 : price * qty) + fee + (tow ? TOW_FEE : 0);
@@ -62,10 +64,10 @@ export default function NewOrder() {
       const o = await api<{ id: number }>("/orders", { body: {
         offer_id: offerId, product_id: isProduct ? Number(p.product_id) : undefined,
         car_id: carId, quantity: qty, delivery_option: isProduct ? delivery : "pickup", payment_method: pay,
-        use_points: usePoints, delivery_address: isProduct && delivery !== "pickup" ? address : "", note,
+        use_points: usePoints, expected_total: Math.round(total * 100) / 100, delivery_address: isProduct && delivery !== "pickup" ? address : "", note,
         tow, tow_address: tow ? towAddress : "", ...(company ? { payment_method: "company" } : {}) } });
       router.replace({ pathname: "/order/[id]", params: { id: o.id } });
-    } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
+    } catch (e: any) { setErr(e.message); if (e.status === 409) loadPrice(); } finally { setBusy(false); }
   };
 
   return (

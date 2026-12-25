@@ -84,6 +84,12 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   return data as T;
 }
 
+// the server's times are UTC (with or without a Z); people read them in their own time
+const local = (iso: string) => new Date(/(Z|[+-]\d\d:?\d\d)$/.test(iso) ? iso : iso + "Z");
+const two = (n: number) => String(n).padStart(2, "0");
+export const localTime = (iso: string) => { const d = local(iso); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
+export const localDate = (iso: string) => { const d = local(iso); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`; };
+
 export const sar = (n: number) => `${Number(n).toLocaleString("ar-SA")} ريال`;
 export const FUELS: Record<string, string> = { petrol: "بنزين", diesel: "ديزل", hybrid: "هايبرد", electric: "كهرباء" };
 export const STATUS: Record<string, string> = {

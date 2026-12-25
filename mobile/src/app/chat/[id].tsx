@@ -1,7 +1,7 @@
 import { router, useLocalSearchParams, useNavigation } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FlatList, KeyboardAvoidingView, Platform, View } from "react-native";
-import { api, STATUS } from "../../lib/api";
+import { api, localTime, STATUS } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Button, C, Chip, ErrorText, Input, Loading, T } from "../../components/ui";
 
@@ -61,7 +61,7 @@ export default function Chat() {
               backgroundColor: mine ? C.brand : "#fff", borderRadius: 14, paddingVertical: 8, paddingHorizontal: 12,
               borderWidth: mine ? 0 : 1, borderColor: C.border }}>
               <T style={{ color: mine ? "#fff" : C.text }}>{m.body}</T>
-              <T muted style={{ fontSize: 11, color: mine ? "#D6E6F2" : C.muted }}>{m.at.slice(11, 16)}</T>
+              <T muted style={{ fontSize: 11, color: mine ? "#D6E6F2" : C.muted }}>{localTime(m.at)}</T>
             </View>
           );
         }} />
