@@ -43,6 +43,7 @@ def seed_catalog(db: Session) -> None:
             b = VehicleBrand(name_ar=ar, name_en=en, sort=i)
             db.add(b)
             db.flush()
+        b.group = D.BRAND_GROUP.get(en, "")
         for mar, men, gens in models:
             m = db.scalar(select(VehicleModel).where(VehicleModel.brand_id == b.id, VehicleModel.name_en == men))
             if not m:

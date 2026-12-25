@@ -48,10 +48,6 @@ export default function Account() {
   const del = () => confirmThen("حذف الحساب", "بنحذف رقمك واسمك وسياراتك نهائياً. متأكد؟", "احذف", async () => {
     try { await api("/me", { method: "DELETE" }); await out(); } catch (e: any) { setErr(e.message); }
   });
-  const removeCar = (c: Car) => confirmThen("حذف السيارة", c.label, "احذف", async () => {
-    try { await api(`/me/cars/${c.id}`, { method: "DELETE" }); setCars(await api<Car[]>("/me/cars")); await refresh(); }
-    catch (e: any) { setErr(e.message); }
-  });
 
   return (
     <ScrollView contentContainerStyle={{ padding: 16 }}>
@@ -75,17 +71,8 @@ export default function Account() {
           {pts.log.slice(0, 3).map((e, i) => <T key={i} muted>{e.points > 0 ? "+" : ""}{e.points} · {e.reason}</T>)}
         </Card>
       )}
-      <T bold>سياراتي</T>
-      {cars.map((c) => (
-        <Card key={c.id}>
-          <View style={{ flexDirection: "row-reverse", justifyContent: "space-between", alignItems: "center" }}>
-            <T>{c.label}{c.is_default ? " · الأساسية" : ""}</T>
-            <Pressable onPress={() => removeCar(c)} hitSlop={8}><Text style={{ color: C.danger }}>حذف</Text></Pressable>
-          </View>
-        </Card>
-      ))}
-      <Button kind="ghost" title="+ أضف سيارة" onPress={() => router.push("/car-setup")} />
       <View style={{ borderRadius: 12, overflow: "hidden", borderWidth: 1, borderColor: C.border, marginTop: 8 }}>
+        <Row icon="🚗" label={`سياراتي (${cars.length})`} onPress={() => router.push("/cars")} />
         <Row icon="🛟" label="الدعم الفني" onPress={() => router.push("/support")} />
         <Row icon="📋" label="طلباتي" onPress={() => router.navigate("/orders")} />
         <Row icon="🔒" label="سياسة الخصوصية" onPress={openPrivacy} />

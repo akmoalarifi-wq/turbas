@@ -17,7 +17,7 @@ from ..models import (
 )
 from ..security import Principal, current_principal, require_customer, require_partner
 from ..services import (
-    award_points_if_due, car_summary, commission_for, mask_contacts, points_balance, reward_for,
+    award_points_if_due, best_offer_for_car, car_summary, commission_for, mask_contacts, points_balance, reward_for,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -132,10 +132,14 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
               customer_note=mask_contacts(body.note.strip()))
     redemption = None
     if body.offer_id:
-        off = db.get(Offer, body.offer_id)
-        partner = off and db.get(Partner, off.partner_id)
-        if not off or not off.active or not partner or not partner.active:
+        picked = db.get(Offer, body.offer_id)
+        partner = picked and db.get(Partner, picked.partner_id)
+        if not picked or not picked.active or not partner or not partner.active:
             raise HTTPException(404, "العرض غير متاح")
+        # the price is always the workshop's price for this exact car, whichever row the customer tapped
+        off = best_offer_for_car(db, partner.id, picked.service_def_id, car)
+        if not off:
+            raise HTTPException(422, "هالورشة ما تقدم هالخدمة لسيارتك")
         sd = db.get(ServiceDef, off.service_def_id)
         o.partner_id, o.offer_id, o.title = partner.id, off.id, sd.name
         o.labor_price, o.warranty_days, o.quantity = off.price, off.warranty_days, 1

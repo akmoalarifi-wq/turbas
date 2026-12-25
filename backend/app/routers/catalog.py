@@ -12,7 +12,7 @@ from ..models import (
     VehicleModel, utcnow,
 )
 from ..security import Principal, current_principal
-from ..services import area_names, partner_ratings, public_partner
+from ..services import area_names, brand_group, offer_fit, partner_ratings, public_partner
 from ..storage import get_storage
 
 router = APIRouter(tags=["catalog"])
@@ -83,10 +83,11 @@ def _sort_rows(rows: list[dict], sort: Sort | None) -> list[dict]:
 @router.get("/offers")
 def offers(
     area_id: int | None = None, service_def_id: int | None = None, category_id: int | None = None,
-    brand_id: int | None = None, cylinders: int | None = None, fuel: str | None = None,
+    brand_id: int | None = None, model_id: int | None = None, cylinders: int | None = None, fuel: str | None = None,
     sort: Sort | None = None, limit: int = Query(50, le=100), db: Session = Depends(get_db),
 ):
-    """Workshop prices for a service, across all workshops in the area."""
+    """Workshop prices for a service, across all workshops in the area.
+    With a car (brand/model): each workshop's price for that car. Without: its general price, or "from" the lowest."""
     stmt = (select(Offer, Partner, ServiceDef)
             .join(Partner, Partner.id == Offer.partner_id)
             .join(ServiceDef, ServiceDef.id == Offer.service_def_id)
@@ -98,21 +99,40 @@ def offers(
     if category_id:
         sub = select(Category.id).where(or_(Category.id == category_id, Category.parent_id == category_id))
         stmt = stmt.where(ServiceDef.category_id.in_(sub))
-    if brand_id:
-        stmt = stmt.where(or_(Offer.fits_brand_id.is_(None), Offer.fits_brand_id == brand_id))
-    if cylinders:
-        stmt = stmt.where(or_(Offer.fits_cylinders.is_(None), Offer.fits_cylinders == cylinders))
-    if fuel:
-        stmt = stmt.where(or_(Offer.fits_fuel.is_(None), Offer.fits_fuel == fuel))
-    rows = db.execute(stmt.limit(500)).all()
-    ratings = partner_ratings(db, list({p.id for _, p, _ in rows}))
+    rows = db.execute(stmt.limit(2000)).all()
+    for_car = brand_id is not None or model_id is not None
+    if model_id and not brand_id:
+        m = db.get(VehicleModel, model_id)
+        brand_id = m.brand_id if m else None
+    group = brand_group(db, brand_id)
+    groups: dict[tuple[int, int], list] = {}
+    for o, p, s in rows:
+        if for_car:
+            sc = offer_fit(o, brand_id, model_id, group, cylinders, fuel)
+        else:  # no car: every variant counts toward "from"; 0 marks the all-cars price
+            narrow = o.fits_model_id or o.fits_brand_id or o.fits_group or o.fits_cylinders is not None or o.fits_fuel
+            sc = 1 if narrow else 0
+        if sc is not None:
+            groups.setdefault((p.id, s.id), []).append((sc, o, p, s))
+    ratings = partner_ratings(db, list({k[0] for k in groups}))
     names = area_names(db)
-    out = [{
-        "id": o.id, "service_def_id": s.id, "service_name": s.name, "price": o.price,
-        "duration_days": o.duration_days, "warranty_days": o.warranty_days,
-        "includes": o.includes or s.includes, "excludes": o.excludes or s.excludes,
-        "provider": public_partner(p, names, ratings),
-    } for o, p, s in rows]
+    out = []
+    for variants in groups.values():
+        if for_car:
+            _, o, p, s = max(variants, key=lambda t: (t[0], -t[1].id))
+            price, price_from = o.price, False
+        else:
+            general = [v for v in variants if v[0] == 0]
+            _, o, p, s = general[0] if general else min(variants, key=lambda t: t[1].price)
+            price_from = len({v[1].price for v in variants}) > 1 or not general
+            price = min(v[1].price for v in variants) if price_from else o.price
+        out.append({
+            "id": o.id, "service_def_id": s.id, "service_name": s.name,
+            "price": price, "price_from": price_from, "for_car": for_car,
+            "duration_days": o.duration_days, "warranty_days": o.warranty_days,
+            "includes": o.includes or s.includes, "excludes": o.excludes or s.excludes,
+            "provider": public_partner(p, names, ratings),
+        })
     return _sort_rows(out, sort)[:limit]
 
 
@@ -120,12 +140,18 @@ def offers(
 def offers_for_my_car(car_id: int, area_id: int | None = None, service_def_id: int | None = None,
                       sort: Sort | None = None, p: Principal = Depends(current_principal),
                       db: Session = Depends(get_db)):
-    """"اعرض لي المناسب لسيارتي": fills the car filters from the customer's saved car."""
+    """"اعرض لي المناسب لسيارتي": each workshop's price for the customer's saved car."""
     car = db.get(Car, car_id)
     if not car or p.role != "customer" or car.user_id != p.id:
         raise HTTPException(404, "السيارة غير موجودة")
-    return offers(area_id=area_id, service_def_id=service_def_id, brand_id=car.brand_id,
-                  cylinders=car.cylinders, fuel=car.fuel, sort=sort, db=db)
+    return offers(area_id=area_id, service_def_id=service_def_id, category_id=None, brand_id=car.brand_id,
+                  model_id=car.model_id, cylinders=car.cylinders, fuel=car.fuel, sort=sort, limit=50, db=db)
+
+
+@router.get("/car-groups")
+def car_groups():
+    from .. import catalog_data as D
+    return [{"id": k, "name": v} for k, v in D.CAR_GROUPS]
 
 
 @router.get("/products")
@@ -178,7 +204,7 @@ def reference():
 
 @router.get("/vehicles/brands")
 def vehicle_brands(db: Session = Depends(get_db)):
-    return [{"id": b.id, "name_ar": b.name_ar, "name_en": b.name_en}
+    return [{"id": b.id, "name_ar": b.name_ar, "name_en": b.name_en, "group": b.group}
             for b in db.scalars(select(VehicleBrand).order_by(VehicleBrand.sort, VehicleBrand.name_en))]
 
 

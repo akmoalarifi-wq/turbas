@@ -10,10 +10,14 @@ const PAY = [["cash", "كاش", true], ["apple_pay", "Apple Pay", false], ["tama
 type Reward = { reward_id: number; service_def_id: number; service_name: string; points_cost: number; affordable: boolean };
 
 export default function NewOrder() {
-  const p = useLocalSearchParams<{ offer_id?: string; product_id?: string; title: string; price: string; diagnosis?: string }>();
+  const p = useLocalSearchParams<{ offer_id?: string; product_id?: string; title: string; price: string; diagnosis?: string;
+    service_def_id?: string; code?: string }>();
   const isProduct = !!p.product_id;
-  const price = Number(p.price);
+  const [price, setPrice] = useState(Number(p.price));
+  const [offerId, setOfferId] = useState(p.offer_id ? Number(p.offer_id) : undefined);
+  const [cars, setCars] = useState<{ id: number; label: string }[]>([]);
   const [carId, setCarId] = useState<number | null>(null);
+  const [fits, setFits] = useState(true);
   const [qty, setQty] = useState(isProduct ? 1 : 1);
   const [delivery, setDelivery] = useState<string>("pickup");
   const [pay, setPay] = useState("cash");
@@ -25,15 +29,21 @@ export default function NewOrder() {
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    api<{ id: number }[]>("/me/cars").then(async (cars) => {
-      const id = cars[0]?.id ?? null;
-      setCarId(id);
-      if (id && !isProduct) {
-        const rs = await api<Reward[]>("/me/rewards", { query: { car_id: id } });
-        setReward(rs.find((r) => r.service_name === p.title) ?? null);
-      }
-    });
+    api<{ id: number; label: string }[]>("/me/cars").then((cs) => { setCars(cs); setCarId(cs[0]?.id ?? null); });
   }, []);
+  // a service's price depends on the car: fetch this workshop's price for the chosen car
+  useEffect(() => {
+    if (!carId || isProduct) return;
+    setUsePoints(false);
+    api<Reward[]>("/me/rewards", { query: { car_id: carId } }).then((rs) => setReward(rs.find((r) => r.service_name === p.title) ?? null));
+    if (!p.service_def_id || !p.code) return;
+    api<{ id: number; price: number; provider: { code: string } }[]>("/offers/for-my-car", { query: { car_id: carId, service_def_id: p.service_def_id } })
+      .then((rows) => {
+        const mine = rows.find((r) => r.provider.code === p.code);
+        setFits(!!mine);
+        if (mine) { setPrice(mine.price); setOfferId(mine.id); }
+      });
+  }, [carId]);
 
   const fee = isProduct ? (DELIVERY.find((d) => d[0] === delivery)?.[2] ?? 0) : 0;
   const total = usePoints ? 0 : price * qty + fee;
@@ -42,7 +52,7 @@ export default function NewOrder() {
     setBusy(true); setErr(null);
     try {
       const o = await api<{ id: number }>("/orders", { body: {
-        offer_id: p.offer_id ? Number(p.offer_id) : undefined, product_id: isProduct ? Number(p.product_id) : undefined,
+        offer_id: offerId, product_id: isProduct ? Number(p.product_id) : undefined,
         car_id: carId, quantity: qty, delivery_option: isProduct ? delivery : "pickup", payment_method: pay,
         use_points: usePoints, delivery_address: isProduct && delivery !== "pickup" ? address : "", note } });
       router.replace({ pathname: "/order/[id]", params: { id: o.id } });
@@ -53,7 +63,19 @@ export default function NewOrder() {
     <Screen>
       <ScrollView>
         <Title>{p.title}</Title>
-        <Card><T>السعر: {sar(price)}{isProduct ? " للحبة" : " أجرة يد"}</T></Card>
+        {cars.length > 0 && (
+          <>
+            <T bold>لأي سيارة؟</T>
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {cars.map((c) => <Chip key={c.id} label={`🚗 ${c.label}`} on={carId === c.id} onPress={() => setCarId(c.id)} />)}
+              <Chip label="+ سيارة ثانية" onPress={() => router.push("/car-setup")} />
+            </View>
+          </>
+        )}
+        <Card><T>السعر: {sar(price)}{isProduct ? " للحبة" : " أجرة يد لسيارتك"}</T>
+          {!isProduct && <T muted>لو احتاجت سيارتك شي زيادة (مثل برمجة أو قطعة)، الورشة ترسل لك إضافة بسعرها وأنت توافق أو ترفض.</T>}
+          {!fits && <T style={{ color: "#C0392B" }}>هالورشة ما تقدم هالخدمة لهالسيارة، ارجع واختر ورشة ثانية.</T>}
+        </Card>
         {isProduct && (
           <>
             <T bold>الكمية</T>
@@ -92,7 +114,7 @@ export default function NewOrder() {
         <Card><T bold>الإجمالي: {sar(total)}</T><T muted>اسم الورشة ورقمها ما يظهرون، والتواصل يكون بالمحادثة داخل التطبيق</T></Card>
         <ErrorText msg={err} />
         <Button title="أرسل الطلب" onPress={submit} busy={busy}
-          disabled={!carId || (isProduct && delivery !== "pickup" && address.trim().length < 5) || (p.diagnosis === "1" && note.trim().length < 3)} />
+          disabled={!carId || !fits || (isProduct && delivery !== "pickup" && address.trim().length < 5) || (p.diagnosis === "1" && note.trim().length < 3)} />
       </ScrollView>
     </Screen>
   );

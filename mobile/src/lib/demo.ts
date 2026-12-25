@@ -49,10 +49,23 @@ const byId = (t: string, id: number) => db[t].find((r: Any) => r.id === Number(i
       if (db.offers.some((o: Any) => o.partner_id === p.id && o.service_def_id === s.id)) return;
       db.offers.push({ id: newId("offers"), partner_id: p.id, service_def_id: s.id, price: Math.round(b * (0.8 + ((i * 7 + j * 13) % 9) / 10) / 5) * 5,
         duration_days: 1, warranty_days: [30, 60, 90, 180][(i + j) % 4], includes: "", excludes: "", fits_brand_id: null,
-        fits_cylinders: null, fits_fuel: null, active: true });
+        fits_model_id: null, fits_group: null, fits_cylinders: null, fits_fuel: null, active: true });
     });
   });
   const pid = (code: string) => db.partners.find((p: Any) => p.code === code).id;
+  // prices that differ by car: European and American cars cost more for some jobs, one model needs programming
+  const svc = (name: string) => db.services.find((x: Any) => x.name === name).id;
+  const model = (en: string) => db.models.find((m: Any) => m.name_en === en);
+  const scoped = (code: string, service: string, price: number, fit: Any) => db.offers.push({ id: newId("offers"), partner_id: pid(code),
+    service_def_id: svc(service), price, duration_days: 1, warranty_days: 90, includes: "", excludes: "", fits_brand_id: null,
+    fits_model_id: null, fits_group: null, fits_cylinders: null, fits_fuel: null, active: true, ...fit });
+  for (const code of ["WR-1001", "WR-1002"]) {
+    scoped(code, "تغيير فحمات أمامية", code === "WR-1001" ? 280 : 260, { fits_group: "european" });
+    scoped(code, "تغيير فحمات أمامية", code === "WR-1001" ? 190 : 170, { fits_group: "american" });
+    scoped(code, "تغيير زيت المحرك", 90, { fits_group: "european" });
+  }
+  scoped("WR-1001", "تغيير فحمات أمامية", 420, { fits_model_id: model("X5").id, includes: "يشمل برمجة الفحمات بالكمبيوتر" });
+  scoped("WR-1001", "تغيير فحمات خلفية", 380, { fits_brand_id: model("X5").brand_id, includes: "يشمل برمجة فرامل اليد الكهربائية" });
   const P = (partner: string, x: Any) => db.products.push({ id: newId("products"), partner_id: pid(partner), grade: "", part_number: "",
     warranty_days: 0, tire_width: null, tire_aspect: null, tire_rim: null, battery_ah: null, viscosity: null, volume_l: null,
     fits_brand_id: null, fits_model_id: null, fits_generation_id: null, stock: 10, active: true, ...x });
@@ -135,6 +148,25 @@ function sortRows(rows: Any[], sort?: string) {
   if (sort === "rating_asc") rows.sort((a, b) => r(a) - r(b));
   return rows;
 }
+function offerFit(o: Any, brandId?: number | null, modelId?: number | null, group?: string | null, cyl?: number | null, fuel?: string | null) {
+  if (o.fits_model_id && o.fits_model_id !== modelId) return null;
+  if (o.fits_brand_id && o.fits_brand_id !== brandId) return null;
+  if (o.fits_group && o.fits_group !== group) return null;
+  if (o.fits_cylinders != null && cyl != null && o.fits_cylinders !== cyl) return null;
+  if (o.fits_fuel && fuel && o.fits_fuel !== fuel) return null;
+  return (o.fits_model_id ? 8 : 0) + (o.fits_brand_id ? 4 : 0) + (o.fits_group ? 2 : 0) + (o.fits_cylinders != null || o.fits_fuel ? 1 : 0);
+}
+const brandGroup = (brandId?: number | null) => (brandId ? byId("brands", brandId)?.group || null : null);
+function bestOfferForCar(partnerId: number, sdId: number, car: Any) {
+  const g = brandGroup(car.brand_id);
+  let best: Any | null = null, bestSc = -1;
+  for (const o of db.offers) {
+    if (o.partner_id !== partnerId || o.service_def_id !== sdId || !o.active) continue;
+    const sc = offerFit(o, car.brand_id, car.model_id, g, car.cylinders, car.fuel);
+    if (sc !== null && (sc > bestSc || (sc === bestSc && o.id < best!.id))) { best = o; bestSc = sc; }
+  }
+  return best;
+}
 const catAndKids = (id: number) => db.categories.filter((c: Any) => c.id === id || c.parent_id === id).map((c: Any) => c.id);
 
 // ---------- session ----------
@@ -210,17 +242,36 @@ on("GET", "/categories", ({ q }) => db.categories.filter((c: Any) => (q.parent_i
 on("GET", "/services", ({ q }) => db.services.filter((s: Any) => (!q.category_id || s.category_id === Number(q.category_id)) && (!q.q || s.name.includes(q.q))));
 function offers(q: Any) {
   const cats = q.category_id ? catAndKids(Number(q.category_id)) : null;
-  const rows = db.offers.filter((o: Any) => {
+  const forCar = q.brand_id != null || q.model_id != null;
+  const brandId = q.brand_id != null ? Number(q.brand_id) : q.model_id != null ? byId("models", q.model_id)?.brand_id : null;
+  const modelId = q.model_id != null ? Number(q.model_id) : null;
+  const group = brandGroup(brandId);
+  const groups = new Map<string, Any[]>();
+  for (const o of db.offers) {
     const p = byId("partners", o.partner_id), s = byId("services", o.service_def_id);
-    return o.active && p.active && p.kind === "workshop" && (!q.area_id || p.area_id === Number(q.area_id))
-      && (!q.service_def_id || o.service_def_id === Number(q.service_def_id)) && (!cats || cats.includes(s.category_id))
-      && (!q.brand_id || o.fits_brand_id === null || o.fits_brand_id === Number(q.brand_id))
-      && (!q.cylinders || o.fits_cylinders === null || o.fits_cylinders === Number(q.cylinders))
-      && (!q.fuel || o.fits_fuel === null || o.fits_fuel === q.fuel);
-  }).map((o: Any) => {
+    if (!o.active || !p.active || p.kind !== "workshop" || (q.area_id && p.area_id !== Number(q.area_id))
+      || (q.service_def_id && o.service_def_id !== Number(q.service_def_id)) || (cats && !cats.includes(s.category_id))) continue;
+    const narrow = o.fits_model_id || o.fits_brand_id || o.fits_group || o.fits_cylinders != null || o.fits_fuel;
+    const sc = forCar ? offerFit(o, brandId, modelId, group, q.cylinders != null ? Number(q.cylinders) : null, q.fuel) : narrow ? 1 : 0;
+    if (sc === null) continue;
+    const k = `${p.id}:${s.id}`;
+    groups.set(k, [...(groups.get(k) ?? []), [sc, o]]);
+  }
+  const rows = [...groups.values()].map((variants) => {
+    let o: Any, price: number, priceFrom = false;
+    if (forCar) {
+      o = variants.reduce((a, b) => (b[0] > a[0] || (b[0] === a[0] && b[1].id < a[1].id) ? b : a))[1];
+      price = o.price;
+    } else {
+      const general = variants.filter((v) => v[0] === 0);
+      o = general.length ? general[0][1] : variants.reduce((a, b) => (b[1].price < a[1].price ? b : a))[1];
+      priceFrom = new Set(variants.map((v) => v[1].price)).size > 1 || !general.length;
+      price = priceFrom ? Math.min(...variants.map((v) => v[1].price)) : o.price;
+    }
     const s = byId("services", o.service_def_id);
-    return { id: o.id, service_def_id: s.id, service_name: s.name, price: o.price, duration_days: o.duration_days, warranty_days: o.warranty_days,
-      includes: o.includes || s.includes, excludes: o.excludes || s.excludes, provider: publicPartner(byId("partners", o.partner_id)) };
+    return { id: o.id, service_def_id: s.id, service_name: s.name, price, price_from: priceFrom, for_car: forCar,
+      duration_days: o.duration_days, warranty_days: o.warranty_days, includes: o.includes || s.includes, excludes: o.excludes || s.excludes,
+      provider: publicPartner(byId("partners", o.partner_id)) };
   });
   return sortRows(rows, q.sort).slice(0, Number(q.limit ?? 50));
 }
@@ -229,7 +280,7 @@ on("GET", "/offers/for-my-car", ({ q }) => {
   const uid = needCustomer();
   const car = byId("cars", q.car_id);
   if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
-  return offers({ ...q, brand_id: car.brand_id, cylinders: car.cylinders, fuel: car.fuel });
+  return offers({ ...q, brand_id: car.brand_id, model_id: car.model_id, cylinders: car.cylinders, fuel: car.fuel });
 });
 on("GET", "/products", ({ q }) => {
   const rows = db.products.filter((x: Any) => {
@@ -247,7 +298,8 @@ on("GET", "/products", ({ q }) => {
   return sortRows(rows, q.sort).slice(0, 50);
 });
 on("GET", "/reference", () => db.reference);
-on("GET", "/vehicles/brands", () => [...db.brands].sort((a: Any, b: Any) => a.sort - b.sort).map(({ id, name_ar, name_en }: Any) => ({ id, name_ar, name_en })));
+on("GET", "/car-groups", () => db.car_groups);
+on("GET", "/vehicles/brands", () => [...db.brands].sort((a: Any, b: Any) => a.sort - b.sort).map(({ id, name_ar, name_en, group }: Any) => ({ id, name_ar, name_en, group })));
 on("GET", "/vehicles/models", ({ q }) => db.models.filter((m: Any) => m.brand_id === Number(q.brand_id))
   .sort((a: Any, b: Any) => a.name_en.localeCompare(b.name_en)).map(({ id, name_ar, name_en }: Any) => ({ id, name_ar, name_en })));
 on("GET", "/vehicles/generations", ({ q }) => db.generations.filter((g: Any) => g.model_id === Number(q.model_id))
@@ -296,7 +348,16 @@ on("DELETE", "/me/cars/:id", ({ p }) => {
   const uid = needCustomer(), car = byId("cars", Number(p[0]));
   if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
   db.cars = db.cars.filter((c: Any) => c !== car);
+  const rest = db.cars.filter((c: Any) => c.user_id === uid);
+  if (car.is_default && rest.length) rest[0].is_default = true;
   return { ok: true };
+});
+on("POST", "/me/cars/:id/default", ({ p }) => {
+  const uid = needCustomer(), car = byId("cars", Number(p[0]));
+  if (!car || car.user_id !== uid) fail(404, "السيارة غير موجودة");
+  db.cars.filter((c: Any) => c.user_id === uid).forEach((c: Any) => (c.is_default = false));
+  car.is_default = true;
+  return carOut(car);
 });
 on("GET", "/me/points", () => {
   const uid = needCustomer(), spend = annualSpend(uid);
@@ -337,9 +398,10 @@ on("POST", "/orders", ({ b }) => {
   let redemption: Any | null = null;
   let partner: Any;
   if (b.offer_id) {
-    const off = byId("offers", b.offer_id);
-    partner = off && byId("partners", off.partner_id);
-    if (!off || !off.active || !partner?.active) fail(404, "العرض غير متاح");
+    const picked = byId("offers", b.offer_id);
+    partner = picked && byId("partners", picked.partner_id);
+    if (!picked || !picked.active || !partner?.active) fail(404, "العرض غير متاح");
+    const off = bestOfferForCar(partner.id, picked.service_def_id, car) ?? fail(422, "هالورشة ما تقدم هالخدمة لسيارتك");
     const sd = byId("services", off.service_def_id);
     Object.assign(o, { partner_id: partner.id, offer_id: off.id, title: sd.name, labor_price: off.price, warranty_days: off.warranty_days, quantity: 1 });
     if (b.use_points) {
@@ -526,26 +588,36 @@ on("POST", "/partner/offers", ({ b }) => {
 const ownOffer = (id: number) => { const o = byId("offers", id); return o && o.partner_id === needPartner() ? o : fail(404, "غير موجود"); };
 on("PUT", "/partner/offers/:id", ({ p, b }) => { Object.assign(ownOffer(Number(p[0])), b); return { ok: true }; });
 on("DELETE", "/partner/offers/:id", ({ p }) => { ownOffer(Number(p[0])).active = false; return { ok: true }; });
+function scopeOf(q: Any) {
+  const sc = { fits_group: q.group ?? null, fits_brand_id: q.brand_id != null ? Number(q.brand_id) : null, fits_model_id: q.model_id != null ? Number(q.model_id) : null };
+  if ([sc.fits_group, sc.fits_brand_id, sc.fits_model_id].filter((x) => x !== null).length > 1) fail(422, "اختر نوع واحد: مجموعة أو ماركة أو موديل");
+  return sc;
+}
+const inScope = (o: Any, sc: Any) => (o.fits_group ?? null) === sc.fits_group && (o.fits_brand_id ?? null) === sc.fits_brand_id
+  && (o.fits_model_id ?? null) === sc.fits_model_id && o.fits_cylinders == null && !o.fits_fuel;
 on("GET", "/partner/price-board", ({ q }) => {
   if (me().kind !== "workshop") fail(403, "الخدمات للورش فقط");
+  const sc = scopeOf(q), all = scopeOf({});
   const cats = catAndKids(Number(q.category_id));
-  const mine = new Map(db.offers.filter((o: Any) => o.partner_id === who!.id && o.fits_brand_id === null && o.active).map((o: Any) => [o.service_def_id, o]));
+  const find = (sid: number, s2: Any) => db.offers.find((o: Any) => o.partner_id === who!.id && o.service_def_id === sid && o.active && inScope(o, s2));
   return db.services.filter((s: Any) => cats.includes(s.category_id)).map((s: Any) => {
-    const o = mine.get(s.id) as Any | undefined;
-    return { service_def_id: s.id, name: s.name, price: o?.price ?? null, duration_days: o?.duration_days ?? null, warranty_days: o?.warranty_days ?? null };
+    const o = find(s.id, sc), g = find(s.id, all);
+    return { service_def_id: s.id, name: s.name, price: o?.price ?? null, duration_days: o?.duration_days ?? null,
+      warranty_days: o?.warranty_days ?? null, general_price: g?.price ?? null };
   });
 });
 on("POST", "/partner/offers/bulk", ({ b }) => {
   if (me().kind !== "workshop") fail(403, "الخدمات للورش فقط");
+  const sc = scopeOf(b);
   let saved = 0, stopped = 0;
   for (const r of b.rows ?? []) {
-    let o = db.offers.find((x: Any) => x.partner_id === who!.id && x.fits_brand_id === null && x.service_def_id === r.service_def_id);
+    let o = db.offers.find((x: Any) => x.partner_id === who!.id && x.service_def_id === r.service_def_id && inScope(x, sc));
     if (r.price === null || r.price === undefined) {
       if (o?.active) { o.active = false; stopped++; }
       continue;
     }
     if (!o) {
-      o = { id: newId("offers"), partner_id: who!.id, service_def_id: r.service_def_id, includes: "", excludes: "", fits_brand_id: null, fits_cylinders: null, fits_fuel: null };
+      o = { id: newId("offers"), partner_id: who!.id, service_def_id: r.service_def_id, includes: "", excludes: "", fits_cylinders: null, fits_fuel: null, ...sc };
       db.offers.push(o);
     }
     Object.assign(o, { price: Number(r.price), duration_days: b.duration_days ?? 1, warranty_days: b.warranty_days ?? 30, active: true });

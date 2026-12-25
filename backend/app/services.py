@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .models import (
-    Area, Car, Order, Partner, PointsEntry, Review, Reward, VehicleBrand, VehicleModel, WarrantyReview, utcnow,
+    Area, Car, Offer, Order, Partner, PointsEntry, Review, Reward, VehicleBrand, VehicleModel, WarrantyReview, utcnow,
 )
 
 # ---------- tiers & points ----------
@@ -119,3 +119,35 @@ def mask_contacts(text: str) -> str:
     text = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
     text = _PHONE_RE.sub("[رقم محجوب]", text)
     return _LINK_RE.sub("[رابط محجوب]", text)
+
+
+# ---------- prices that depend on the car ----------
+def offer_fit(o, brand_id=None, model_id=None, group=None, cylinders=None, fuel=None) -> int | None:
+    """How specifically an offer matches a car (higher wins), or None if it doesn't fit.
+    A workshop can price a service for all cars, a car group, a make or one model."""
+    if o.fits_model_id and o.fits_model_id != model_id:
+        return None
+    if o.fits_brand_id and o.fits_brand_id != brand_id:
+        return None
+    if o.fits_group and o.fits_group != group:
+        return None
+    if o.fits_cylinders is not None and cylinders is not None and o.fits_cylinders != cylinders:
+        return None
+    if o.fits_fuel and fuel and o.fits_fuel != fuel:
+        return None
+    return (8 if o.fits_model_id else 0) + (4 if o.fits_brand_id else 0) + (2 if o.fits_group else 0) + \
+        (1 if (o.fits_cylinders is not None or o.fits_fuel) else 0)
+
+
+def brand_group(db: Session, brand_id: int | None) -> str | None:
+    b = brand_id and db.get(VehicleBrand, brand_id)
+    return (b.group or None) if b else None
+
+
+def best_offer_for_car(db: Session, partner_id: int, service_def_id: int, car) -> "Offer | None":
+    rows = db.scalars(select(Offer).where(Offer.partner_id == partner_id, Offer.service_def_id == service_def_id,
+                                          Offer.active.is_(True))).all()
+    g = brand_group(db, car.brand_id)
+    scored = [(offer_fit(o, car.brand_id, car.model_id, g, car.cylinders, car.fuel), o) for o in rows]
+    scored = [(sc, o) for sc, o in scored if sc is not None]
+    return max(scored, key=lambda t: (t[0], -t[1].id))[1] if scored else None

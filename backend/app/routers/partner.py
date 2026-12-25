@@ -7,7 +7,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..models import Category, Offer, Order, Partner, Product, Redemption, ServiceDef
+from ..models import Category, Offer, Order, Partner, Product, Redemption, ServiceDef, VehicleBrand, VehicleModel
 from ..security import Principal, require_partner
 from ..services import partner_ratings
 from ..storage import MAX_BYTES, get_storage, sniff
@@ -23,6 +23,8 @@ class OfferIn(BaseModel):
     includes: str = Field(default="", max_length=300)
     excludes: str = Field(default="", max_length=300)
     fits_brand_id: int | None = None
+    fits_model_id: int | None = None
+    fits_group: Literal["asian", "american", "european", "chinese"] | None = None
     fits_cylinders: int | None = Field(default=None, ge=0, le=16)
     fits_fuel: Literal["petrol", "diesel", "hybrid", "electric"] | None = None
     active: bool = True
@@ -65,7 +67,8 @@ def me(p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
 def my_offers(p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
     rows = db.execute(select(Offer, ServiceDef).join(ServiceDef, ServiceDef.id == Offer.service_def_id)
                       .where(Offer.partner_id == p.id)).all()
-    return [{"id": o.id, "service_def_id": s.id, "service_name": s.name, "price": o.price,
+    return [{"id": o.id, "service_def_id": s.id, "service_name": s.name, "price": o.price, "fits_group": o.fits_group,
+             "fits_brand_id": o.fits_brand_id, "fits_model_id": o.fits_model_id,
              "duration_days": o.duration_days, "warranty_days": o.warranty_days, "includes": o.includes,
              "excludes": o.excludes, "active": o.active} for o, s in rows]
 
@@ -192,44 +195,76 @@ async def upload_image(product_id: int, file: UploadFile, p: Principal = Depends
 
 
 # ---------- fast data entry ----------
+# A "scope" says which cars a price is for: all cars (no scope), a car group, one make, or one model.
+# The customer always sees the most specific price that fits their car.
+Group = Literal["asian", "american", "european", "chinese"]
+
+
 class BulkPriceRow(BaseModel):
     service_def_id: int
-    price: float | None = Field(default=None, ge=0, le=100_000)  # None = stop offering this service
+    price: float | None = Field(default=None, ge=0, le=100_000)  # None = no price for this scope
 
 
 class BulkPricesIn(BaseModel):
     rows: list[BulkPriceRow] = Field(max_length=150)
     duration_days: float = Field(default=1, gt=0, le=90)
     warranty_days: int = Field(default=30, ge=0, le=1825)
+    group: Group | None = None
+    brand_id: int | None = None
+    model_id: int | None = None
+
+
+def _scope(db: Session, group: str | None, brand_id: int | None, model_id: int | None) -> dict:
+    if sum(x is not None for x in (group, brand_id, model_id)) > 1:
+        raise HTTPException(422, "اختر نوع واحد: مجموعة أو ماركة أو موديل")
+    if brand_id is not None and not db.get(VehicleBrand, brand_id):
+        raise HTTPException(422, "الماركة غير موجودة")
+    if model_id is not None and not db.get(VehicleModel, model_id):
+        raise HTTPException(422, "الموديل غير موجود")
+    return {"fits_group": group, "fits_brand_id": brand_id, "fits_model_id": model_id}
+
+
+def _in_scope(q, sc: dict):
+    for col in ("fits_group", "fits_brand_id", "fits_model_id"):
+        v = sc[col]
+        q = q.where(getattr(Offer, col).is_(None) if v is None else getattr(Offer, col) == v)
+    return q.where(Offer.fits_cylinders.is_(None), Offer.fits_fuel.is_(None))
 
 
 @router.get("/price-board")
-def price_board(category_id: int, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
-    """Every service in a category (and its sub-categories) with my current general price, to fill in one screen."""
+def price_board(category_id: int, group: Group | None = None, brand_id: int | None = None, model_id: int | None = None,
+                p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """Every service in a category with my price for this scope, plus my all-cars price to compare."""
     if _me(db, p).kind != "workshop":
         raise HTTPException(403, "الخدمات للورش فقط")
+    sc = _scope(db, group, brand_id, model_id)
     cats = select(Category.id).where(or_(Category.id == category_id, Category.parent_id == category_id))
     svcs = db.scalars(select(ServiceDef).where(ServiceDef.category_id.in_(cats)).order_by(ServiceDef.id)).all()
-    mine = {o.service_def_id: o for o in db.scalars(select(Offer).where(
-        Offer.partner_id == p.id, Offer.fits_brand_id.is_(None), Offer.active.is_(True)))}
-    return [{"service_def_id": sd.id, "name": sd.name, "price": mine[sd.id].price if sd.id in mine else None,
+    base = select(Offer).where(Offer.partner_id == p.id, Offer.active.is_(True))
+    mine = {o.service_def_id: o for o in db.scalars(_in_scope(base, sc))}
+    general = {o.service_def_id: o for o in db.scalars(_in_scope(base, _scope(db, None, None, None)))}
+    return [{"service_def_id": sd.id, "name": sd.name,
+             "price": mine[sd.id].price if sd.id in mine else None,
              "duration_days": mine[sd.id].duration_days if sd.id in mine else None,
-             "warranty_days": mine[sd.id].warranty_days if sd.id in mine else None} for sd in svcs]
+             "warranty_days": mine[sd.id].warranty_days if sd.id in mine else None,
+             "general_price": general[sd.id].price if sd.id in general else None} for sd in svcs]
 
 
 @router.post("/offers/bulk")
 def bulk_prices(body: BulkPricesIn, p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
-    """Save many prices at once. A row with no price stops that service. Only the general (all-cars) offer is touched."""
+    """Save many prices at once for one scope. A row with no price removes this scope's price
+    (for all cars: stops the service; for a group/make/model: the all-cars price applies again)."""
     if _me(db, p).kind != "workshop":
         raise HTTPException(403, "الخدمات للورش فقط")
+    sc = _scope(db, body.group, body.brand_id, body.model_id)
     ids = {r.service_def_id for r in body.rows}
     if len(ids) != len(body.rows):
         raise HTTPException(422, "خدمة مكررة")
     known = set(db.scalars(select(ServiceDef.id).where(ServiceDef.id.in_(ids))))
     if known != ids:
         raise HTTPException(422, "خدمة غير موجودة")
-    existing = {o.service_def_id: o for o in db.scalars(select(Offer).where(
-        Offer.partner_id == p.id, Offer.fits_brand_id.is_(None), Offer.service_def_id.in_(ids)))}
+    existing = {o.service_def_id: o for o in db.scalars(_in_scope(
+        select(Offer).where(Offer.partner_id == p.id, Offer.service_def_id.in_(ids)), sc))}
     saved = stopped = 0
     for r in body.rows:
         o = existing.get(r.service_def_id)
@@ -239,7 +274,7 @@ def bulk_prices(body: BulkPricesIn, p: Principal = Depends(require_partner), db:
                 stopped += 1
             continue
         if o is None:
-            o = Offer(partner_id=p.id, service_def_id=r.service_def_id)
+            o = Offer(partner_id=p.id, service_def_id=r.service_def_id, **sc)
             db.add(o)
         o.price, o.duration_days, o.warranty_days, o.active = r.price, body.duration_days, body.warranty_days, True
         saved += 1

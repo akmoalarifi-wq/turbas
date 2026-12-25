@@ -1,5 +1,5 @@
-import { router } from "expo-router";
-import { useEffect, useState } from "react";
+import { router, useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { api } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
@@ -28,6 +28,8 @@ export default function HomeScreen() {
   const { me, areaId, setAreaId } = useAuth();
   const [areas, setAreas] = useState<{ id: number; name: string }[]>([]);
   const [home, setHome] = useState<Home | null>(null);
+  const [car, setCar] = useState<{ label: string } | null>(null);
+  useFocusEffect(useCallback(() => { api<{ label: string }[]>("/me/cars").then((c) => setCar(c[0] ?? null)); }, []));
 
   useEffect(() => {
     api("/areas").then((a) => { setAreas(a); if (!areaId && a[0]) setAreaId(a[0].id); });
@@ -46,6 +48,15 @@ export default function HomeScreen() {
             <Text style={{ color: C.brand }}>{me?.points ?? 0} نقطة · {me?.tier_name}</Text>
           </Pressable>
         </View>
+        <Pressable onPress={() => router.push("/cars")} style={{ flexDirection: "row-reverse", alignItems: "center", backgroundColor: "#fff",
+          borderRadius: 12, borderWidth: 1, borderColor: C.border, padding: 12, marginBottom: 8 }}>
+          <Text style={{ fontSize: 20, marginLeft: 8 }}>🚗</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: C.muted, fontSize: 12, textAlign: "right" }}>الأسعار لسيارتك</Text>
+            <Text style={{ fontSize: 16, fontWeight: "600", textAlign: "right" }}>{car?.label ?? "أضف سيارتك"}</Text>
+          </View>
+          <Text style={{ color: C.brand }}>سياراتي ‹</Text>
+        </Pressable>
         <T bold>المنطقة الصناعية</T>
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
           {areas.map((a) => <Chip key={a.id} label={a.name} on={areaId === a.id} onPress={() => setAreaId(a.id)} />)}

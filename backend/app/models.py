@@ -65,6 +65,7 @@ class VehicleBrand(Base):
     name_ar: Mapped[str] = mapped_column(String(60), unique=True)
     name_en: Mapped[str] = mapped_column(String(60))
     sort: Mapped[int] = mapped_column(Integer, default=0)
+    group: Mapped[str] = mapped_column(String(16), default="")  # asian | american | european | chinese
 
 
 class VehicleModel(Base):
@@ -133,6 +134,8 @@ class Offer(Base):
     excludes: Mapped[str] = mapped_column(Text, default="")
     # optional fit filters (NULL = fits all)
     fits_brand_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_brands.id"), nullable=True)
+    fits_model_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_models.id"), nullable=True)
+    fits_group: Mapped[str | None] = mapped_column(String(16), nullable=True)
     fits_cylinders: Mapped[int | None] = mapped_column(Integer, nullable=True)
     fits_fuel: Mapped[str | None] = mapped_column(String(16), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)

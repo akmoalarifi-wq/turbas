@@ -399,3 +399,16 @@ TIRE_SIZES = ["175/70R13", "185/65R14", "185/65R15", "195/65R15", "195/55R16", "
               "265/70R17", "275/55R20", "275/60R20", "275/65R18", "275/70R18", "285/45R22", "285/50R20",
               "285/60R18"]
 BATTERY_AH = [35, 45, 55, 60, 65, 70, 75, 80, 90, 95, 100, 110, 120, 150, 200]
+
+
+# Car groups for pricing: a workshop can set one price per group instead of per make.
+CAR_GROUPS = [("asian", "ياباني وكوري"), ("american", "أمريكي"), ("european", "أوروبي"), ("chinese", "صيني")]
+BRAND_GROUP = {
+    **{b: "asian" for b in ("Toyota", "Lexus", "Nissan", "Infiniti", "Hyundai", "Kia", "Genesis", "Honda", "Mazda",
+                            "Mitsubishi", "Suzuki", "Isuzu")},
+    **{b: "american" for b in ("Chevrolet", "GMC", "Cadillac", "Ford", "Lincoln", "Dodge", "Chrysler", "Jeep", "RAM",
+                               "Tesla", "Lucid")},
+    **{b: "european" for b in ("Mercedes-Benz", "BMW", "Audi", "Volkswagen", "Porsche", "Land Rover", "Volvo", "Renault",
+                               "Peugeot")},
+    **{b: "chinese" for b in ("Changan", "Geely", "MG", "Haval", "Tank", "Chery", "Jetour", "GAC", "BYD")},
+}

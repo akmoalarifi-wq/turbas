@@ -84,13 +84,31 @@ def add_car(body: CarIn, p: Principal = Depends(require_customer), db: Session =
     return _car_out(car, db)
 
 
+@router.post("/cars/{car_id}/default")
+def make_default(car_id: int, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
+    """The car the app shows prices for unless the customer picks another one."""
+    car = db.get(Car, car_id)
+    if not car or car.user_id != p.id:
+        raise HTTPException(404, "السيارة غير موجودة")
+    db.execute(update(Car).where(Car.user_id == p.id).values(is_default=False))
+    car.is_default = True
+    db.commit()
+    return _car_out(car, db)
+
+
 @router.delete("/cars/{car_id}")
 def delete_car(car_id: int, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
     car = db.get(Car, car_id)
     if not car or car.user_id != p.id:
         raise HTTPException(404, "السيارة غير موجودة")
     db.execute(update(Order).where(Order.car_id == car_id).values(car_id=None))
+    was_default = car.is_default
     db.delete(car)
+    db.flush()
+    if was_default:
+        nxt = db.scalar(select(Car).where(Car.user_id == p.id).order_by(Car.id))
+        if nxt:
+            nxt.is_default = True
     db.commit()
     return {"ok": True}
 

@@ -6,7 +6,7 @@ import { useAuth } from "../../lib/auth";
 import { Card, Chip, ErrorText, Loading, Screen, T } from "../../components/ui";
 import { ProviderLine, type Provider } from "../../components/provider";
 
-type Offer = { id: number; service_name: string; price: number; duration_days: number; warranty_days: number;
+type Offer = { id: number; service_def_id: number; service_name: string; price: number; price_from: boolean; for_car: boolean; duration_days: number; warranty_days: number;
   includes: string; excludes: string; provider: Provider };
 
 const SORTS = [["price_asc", "الأرخص"], ["price_desc", "الأغلى"], ["rating_desc", "الأعلى تقييم"], ["rating_asc", "الأقل تقييم"]];
@@ -33,17 +33,19 @@ export default function ServiceOffers() {
       <Stack.Screen options={{ title: name ?? "الأسعار" }} />
       <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
         {SORTS.map(([k, v]) => <Chip key={k} label={v} on={sort === k} onPress={() => setSort(k)} />)}
-        <Chip label="المناسب لسيارتي" on={mine} onPress={() => setMine(!mine)} />
+        <Chip label="أسعار سيارتي" on={mine} onPress={() => setMine(!mine)} />
       </View>
+      {!mine && <T muted>"من" يعني السعر يختلف حسب السيارة. فعّل "أسعار سيارتي" عشان تشوف السعر بالضبط.</T>}
       {diagnosis === "1" && <Card><T>اختر ورشة للفحص، وبالخطوة الجاية اكتب وش تحس فيه بالسيارة. بعد الفحص الورشة تعطيك العطل وسعر الإصلاح، وتقدر توافق أو ترفض.</T></Card>}
       <ErrorText msg={err} />
       {!offers ? <Loading /> : (
         <FlatList data={offers} keyExtractor={(o) => String(o.id)}
           ListEmptyComponent={<T muted>ما فيه أسعار لهالخدمة بهالمنطقة للحين</T>}
           renderItem={({ item: o }) => (
-            <Card onPress={() => router.push({ pathname: "/order/new", params: { offer_id: o.id, title: o.service_name, price: o.price, diagnosis: diagnosis ?? "" } })}>
+            <Card onPress={() => router.push({ pathname: "/order/new", params: { offer_id: o.id, title: o.service_name, price: o.price, diagnosis: diagnosis ?? "",
+              service_def_id: o.service_def_id, code: o.provider.code } })}>
               <View style={{ flexDirection: "row-reverse", justifyContent: "space-between" }}>
-                <T bold>{sar(o.price)}</T>
+                <T bold>{o.price_from ? `من ${sar(o.price)}` : sar(o.price)}{o.for_car ? " لسيارتك" : ""}</T>
                 <T muted>{o.duration_days} يوم · ضمان {o.warranty_days} يوم</T>
               </View>
               <ProviderLine p={o.provider} />
