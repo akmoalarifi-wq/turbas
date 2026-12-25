@@ -5,8 +5,9 @@ import { api, API_URL, DEMO, sar } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Button, C, Card, ErrorText, Input, T, Title } from "../../components/ui";
 
-type Points = { balance: number; tier_name: string; annual_spend: number; next_at: number | null;
-  log: { points: number; reason: string; at: string }[] };
+type Points = { balance: number; tier_name: string; annual_spend: number; next_at: number | null; earn_rules: string;
+  next_expiry: { points: number; on: string } | null; log: { points: number; reason: string; at: string }[] };
+type Reward = { service_name: string; easy: boolean; points_per_sar: number };
 type Car = { id: number; label: string; is_default: boolean };
 
 /** One tappable line in a settings-style list. */
@@ -35,13 +36,17 @@ export default function Account() {
   const { me, signOut, refresh } = useAuth();
   const [pts, setPts] = useState<Points | null>(null);
   const [cars, setCars] = useState<Car[]>([]);
+  const [rewards, setRewards] = useState<Reward[]>([]);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState("");
   const [err, setErr] = useState<string | null>(null);
 
   useFocusEffect(useCallback(() => {
     api<Points>("/me/points").then(setPts);
-    api<Car[]>("/me/cars").then(setCars);
+    api<Car[]>("/me/cars").then((cs) => {
+      setCars(cs);
+      if (cs[0]) api<Reward[]>("/me/rewards", { query: { car_id: cs[0].id } }).then(setRewards);
+    });
   }, []));
 
   const out = async () => { await signOut(); router.replace("/login"); };
@@ -68,7 +73,22 @@ export default function Account() {
         <Card>
           <T bold>{pts.balance} نقطة · فئة {pts.tier_name}</T>
           <T muted>صرفك آخر 12 شهر {sar(pts.annual_spend)}{pts.next_at ? ` · باقي ${sar(pts.next_at - pts.annual_spend)} للفئة الجاية` : ""}</T>
+          <T muted>{pts.earn_rules}. وتنتهي بعد سنتين.</T>
+          {pts.next_expiry && <T muted>{pts.next_expiry.points} نقطة تنتهي يوم {pts.next_expiry.on}</T>}
           {pts.log.slice(0, 3).map((e, i) => <T key={i} muted>{e.points > 0 ? "+" : ""}{e.points} · {e.reason}</T>)}
+        </Card>
+      )}
+      {rewards.some((r) => r.easy) && (
+        <Card>
+          <T bold>بدّل نقاطك بخدمة مجانية</T>
+          <T muted>النقاط تغطي أجرة اليد كاملة. مثلاً تغيير زيت أجرته 20 ريال = {Math.round(20 * rewards[0].points_per_sar)} نقطة.</T>
+          <View style={{ flexDirection: "row-reverse", flexWrap: "wrap" }}>
+            {rewards.filter((r) => r.easy).map((r) => (
+              <Text key={r.service_name} style={{ backgroundColor: "#EAF3EC", color: C.ok, borderRadius: 12, paddingHorizontal: 10,
+                paddingVertical: 4, margin: 3, fontSize: 13 }}>{r.service_name}</Text>
+            ))}
+          </View>
+          <T muted>تختار الخدمة من الورش، وبصفحة الطلب تضغط "استخدم النقاط".</T>
         </Card>
       )}
       <View style={{ borderRadius: 12, overflow: "hidden", borderWidth: 1, borderColor: C.border, marginTop: 8 }}>

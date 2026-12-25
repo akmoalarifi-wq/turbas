@@ -47,3 +47,14 @@ def login(c, phone, role="customer", name="عبدالرحمن"):
 def _media(tmp_path, monkeypatch):
     from app.config import get_settings
     monkeypatch.setattr(get_settings(), "media_dir", str(tmp_path / "media"))
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+
+def add_part_photos(c, partner_headers, order_id):
+    """The 4 photos a part replacement needs before it can be delivered."""
+    for kind in ("old_before", "old_after", "new_before", "new_after"):
+        r = c.post(f"/api/v1/orders/{order_id}/photos/{kind}", headers=partner_headers,
+                   files={"file": ("p.png", PNG, "image/png")})
+        assert r.status_code == 201, r.text

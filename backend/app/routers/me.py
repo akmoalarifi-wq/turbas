@@ -12,7 +12,7 @@ from ..models import (
     AuthSession, Car, Order, PointsEntry, Reward, ServiceDef, User, VehicleGeneration, VehicleModel, utcnow,
 )
 from ..security import Principal, require_customer
-from ..services import annual_spend, car_summary, no_shows, point_value, points_balance, tier_for
+from ..services import annual_spend, car_summary, next_expiry, no_shows, point_value, points_balance, tier_for
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -120,7 +120,10 @@ def my_points(p: Principal = Depends(require_customer), db: Session = Depends(ge
     log = db.scalars(select(PointsEntry).where(PointsEntry.user_id == p.id)
                      .order_by(PointsEntry.id.desc()).limit(50))
     spend = annual_spend(db, p.id)
-    return {"balance": points_balance(db, p.id), "sar_per_point": get_settings().sar_per_point,
+    s = get_settings()
+    return {"balance": points_balance(db, p.id), "next_expiry": next_expiry(db, p.id),
+            "earn_rules": "نقطة عن كل ريال بالورش، ونقطة عن كل 2.5 ريال بالقطع والكفرات والبطاريات والزيوت",
+            "expire_days": s.points_expire_days,
             **tier_for(spend), "annual_spend": spend,
             "log": [{"points": e.points, "reason": e.reason, "order_id": e.order_id,
                      "at": e.created_at.isoformat()} for e in log]}
@@ -142,9 +145,12 @@ def my_rewards(car_id: int, p: Principal = Depends(require_customer), db: Sessio
     bal = points_balance(db, p.id)
     # the real cost depends on the workshop's labor price: max(points_cost, ceil(labor * points_per_sar))
     per_sar = get_settings().redemption_platform_share / point_value()
-    return [{"reward_id": r.id, "service_def_id": s.id, "service_name": s.name, "points_cost": r.points_cost,
-             "points_per_sar": round(per_sar, 4), "balance": bal, "affordable": bal >= r.points_cost}
-            for r, s in best.values()]
+    from .. import catalog_data as D
+    out = [{"reward_id": r.id, "service_def_id": s.id, "service_name": s.name, "points_cost": r.points_cost,
+            "points_per_sar": round(per_sar, 4), "balance": bal, "affordable": bal >= r.points_cost,
+            "easy": s.name in D.EASY_REWARDS} for r, s in best.values()]
+    out.sort(key=lambda x: (not x["easy"], x["service_name"]))
+    return out
 
 
 @router.delete("")

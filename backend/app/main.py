@@ -44,7 +44,7 @@ def create_app() -> FastAPI:
             raise HTTPException(404)
         resp = FileResponse(static / admin_files[name])
         resp.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' https:; "
             "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
         return resp
 
@@ -62,7 +62,7 @@ def create_app() -> FastAPI:
             resp.headers["Content-Security-Policy"] = "default-src 'none'"
             return resp
 
-    site_csp = "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    site_csp = "default-src 'none'; style-src 'self'; img-src 'self' https:; frame-ancestors 'none'; base-uri 'none'"
 
     @app.get("/", include_in_schema=False)
     def home_page():

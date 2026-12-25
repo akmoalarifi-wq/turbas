@@ -92,7 +92,7 @@ export const STATUS: Record<string, string> = {
 };
 
 export async function uploadImage(path: string, uri: string, mime = "image/jpeg") {
-  if (DEMO) return demoImage(Number(path.split("/")[3]), uri);
+  if (DEMO) return demoImage(path, uri);
   const form = new FormData();
   form.append("file", { uri, name: "photo.jpg", type: mime } as unknown as Blob);
   const res = await fetch(`${API_URL}/api/v1${path}`, {

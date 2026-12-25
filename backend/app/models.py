@@ -53,6 +53,8 @@ class Partner(Base):
     area_id: Mapped[int] = mapped_column(ForeignKey("areas.id"))
     map_url: Mapped[str] = mapped_column(String(300), default="")  # shown only after the partner confirms an order
     google_rating: Mapped[float | None] = mapped_column(Float, nullable=True)
+    vat_number: Mapped[str] = mapped_column(String(15), default="")  # 15 digits when VAT-registered; printed on invoices
+    cr_number: Mapped[str] = mapped_column(String(20), default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -120,6 +122,8 @@ class ServiceDef(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     includes: Mapped[str] = mapped_column(Text, default="")
     excludes: Mapped[str] = mapped_column(Text, default="")
+    # a part comes off and a new one goes on: the workshop must add 4 photos before delivering
+    part_replacement: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class Offer(Base):
@@ -274,6 +278,7 @@ class PointsEntry(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     points: Mapped[int] = mapped_column(Integer)  # + earn, - spend
+    kind: Mapped[str] = mapped_column(String(10), default="earn")  # earn | bonus | spend | refund | expire
     reason: Mapped[str] = mapped_column(String(60))
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -386,3 +391,43 @@ class CancelRequest(Base):
     decision_note: Mapped[str] = mapped_column(String(300), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class Invoice(Base):
+    """Issued once an order is delivered and paid. The workshop or shop is the seller.
+    Kept frozen (lines as JSON) so it can later be reported to ZATCA as is."""
+    __tablename__ = "invoices"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), unique=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    number: Mapped[str] = mapped_column(String(40), unique=True)  # e.g. WR-1001-000017
+    uuid: Mapped[str] = mapped_column(String(36), unique=True)
+    kind: Mapped[str] = mapped_column(String(16))  # simplified_tax | receipt (seller not VAT-registered)
+    seller_name: Mapped[str] = mapped_column(String(120))
+    seller_vat: Mapped[str] = mapped_column(String(15), default="")
+    seller_cr: Mapped[str] = mapped_column(String(20), default="")
+    lines_json: Mapped[str] = mapped_column(Text)
+    total_excl_vat: Mapped[float] = mapped_column(Float)
+    vat_amount: Mapped[float] = mapped_column(Float)
+    total: Mapped[float] = mapped_column(Float)
+    qr_tlv: Mapped[str] = mapped_column(Text, default="")  # ZATCA phase-1 QR (base64 TLV)
+    issued_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class OrderPhoto(Base):
+    """Proof photos for a part replacement: the old part on the car and off it, the new part before and after fitting.
+    Required for part-replacement services before the order can be delivered. For warranty and disputes."""
+    __tablename__ = "order_photos"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # old_before | old_after | new_before | new_after
+    image_key: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class RateSetting(Base):
+    """Commission and loyalty rates the admin can change without a new release."""
+    __tablename__ = "rate_settings"
+    key: Mapped[str] = mapped_column(String(40), primary_key=True)
+    value: Mapped[float] = mapped_column(Float)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

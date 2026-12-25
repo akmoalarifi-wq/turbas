@@ -1,4 +1,4 @@
-from tests.conftest import login
+from tests.conftest import add_part_photos, login
 from tests.test_flow import _car
 
 
@@ -17,7 +17,9 @@ def test_loyalty_fund_and_partner_net(client):
     admin = login(client, "0555555555", role="admin")
     before = client.get("/api/v1/admin/stats", headers=admin).json()["loyalty_fund"]
     o = client.post("/api/v1/orders", headers=cust, json={"offer_id": off["id"], "car_id": car}).json()
-    for step in ("confirm", "deliver", "cash-received"):
+    assert client.post(f"/api/v1/orders/{o['id']}/confirm", headers=ws).status_code == 200
+    add_part_photos(client, ws, o["id"])
+    for step in ("deliver", "cash-received"):
         assert client.post(f"/api/v1/orders/{o['id']}/{step}", headers=ws).status_code == 200
     seen = client.get(f"/api/v1/orders/{o['id']}", headers=ws).json()
     assert seen["commission_rate"] == 0.15 and seen["loyalty_rate"] == 0.05 and seen["loyalty"] == round(o["total"] * 0.05, 2)
@@ -27,7 +29,7 @@ def test_loyalty_fund_and_partner_net(client):
     assert st["net"] == round(st["sales"] - st["commission"] - st["loyalty"] + st["points_payouts_from_terbas"], 2)
 
 
-def test_shop_orders_earn_no_points(client):
+def test_shop_rates_and_points(client):
     cust = login(client, "0551237002")
     car = _car(client, cust)
     pr = client.get("/api/v1/products", params={"kind": "tires"}).json()[0]
@@ -35,7 +37,38 @@ def test_shop_orders_earn_no_points(client):
     shop = login(client, "0500000010", role="partner")
     for step in ("confirm", "deliver", "cash-received"):
         client.post(f"/api/v1/orders/{o['id']}/{step}", headers=shop)
-    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == 0
+    seen = client.get(f"/api/v1/orders/{o['id']}", headers=shop).json()
+    assert seen["commission_rate"] == 0.06 and seen["loyalty_rate"] == 0.02  # tires count as genuine
+    # shops pay 2% into the fund: 1 point per 2.5 SAR
+    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == int(o["total"] / 2.5)
+    # commercial parts: 10% + 2%; genuine parts: 6% + 2%
+    ps = login(client, "0500000006", role="partner")
+    ids = {}
+    for grade in ("تجاري", "أصلي"):
+        ids[grade] = client.post("/api/v1/partner/products", headers=ps, json={
+            "kind": "parts", "name": f"فحمات {grade}", "grade": grade, "price": 200, "stock": 5}).json()["id"]
+    for grade, rate in (("تجاري", 0.10), ("أصلي", 0.06)):
+        oo = client.post("/api/v1/orders", headers=cust, json={"product_id": ids[grade], "car_id": car}).json()
+        assert client.get(f"/api/v1/orders/{oo['id']}", headers=ps).json()["commission_rate"] == rate
+
+
+def test_admin_changes_rates_for_new_orders(client):
+    admin = login(client, "0555555555", role="admin")
+    rows = {r["key"]: r["percent"] for r in client.get("/api/v1/admin/rates", headers=admin).json()}
+    assert rows == {"commission_workshop": 15, "loyalty_workshop": 5, "commission_parts_commercial": 10,
+                    "commission_genuine": 6, "loyalty_shop": 2}
+    cust = login(client, "0551237009")
+    car = _car(client, cust)
+    old = client.post("/api/v1/orders", headers=cust, json={"offer_id": _ws_offer(client)["id"], "car_id": car}).json()
+    assert client.put("/api/v1/admin/rates/commission_workshop", headers=admin, json={"percent": 14}).status_code == 200
+    assert client.put("/api/v1/admin/rates/commission_workshop", headers=admin, json={"percent": 90}).status_code == 422
+    assert client.put("/api/v1/admin/rates/nope", headers=admin, json={"percent": 1}).status_code == 404
+    new = client.post("/api/v1/orders", headers=cust, json={"offer_id": _ws_offer(client)["id"], "car_id": car}).json()
+    ws = login(client, WS["WR-1001"], role="partner")
+    assert client.get(f"/api/v1/orders/{old['id']}", headers=ws).json()["commission_rate"] == 0.15
+    assert client.get(f"/api/v1/orders/{new['id']}", headers=ws).json()["commission_rate"] == 0.14
+    client.put("/api/v1/admin/rates/commission_workshop", headers=admin, json={"percent": 15})
+    assert client.put("/api/v1/admin/rates/commission_workshop", headers=cust, json={"percent": 1}).status_code in (401, 403)
 
 
 def test_workshop_cannot_cancel_after_accepting(client):
@@ -82,3 +115,30 @@ def test_no_show_suspends_after_three(client):
     assert client.post(f"/api/v1/admin/no-shows/{ids[0]}/undo", headers=admin).status_code == 200
     assert client.get("/api/v1/me", headers=cust).json()["suspended_until"] is None
     assert client.post("/api/v1/orders", headers=cust, json={"offer_id": _ws_offer(client, "WR-1002")["id"], "car_id": car}).status_code == 201
+
+
+def test_points_expire_after_two_years(client):
+    from datetime import timedelta
+    from app.db import get_engine
+    from app.models import PointsEntry, User, utcnow
+    from sqlalchemy.orm import Session
+    cust = login(client, "0551237010")
+    uid = client.get("/api/v1/me", headers=cust).json()["id"]
+    with Session(get_engine()) as db:
+        db.add_all([PointsEntry(user_id=uid, points=300, kind="earn", reason="قديم", created_at=utcnow() - timedelta(days=800)),
+                    PointsEntry(user_id=uid, points=-100, kind="spend", reason="صرف", created_at=utcnow() - timedelta(days=700)),
+                    PointsEntry(user_id=uid, points=500, kind="earn", reason="جديد", created_at=utcnow() - timedelta(days=10))])
+        db.commit()
+    pts = client.get("/api/v1/me/points", headers=cust).json()
+    assert pts["balance"] == 500  # 200 old unspent points expired, oldest spent first
+    assert pts["next_expiry"]["points"] == 500
+    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == 500  # expires once
+
+
+def test_cheap_reward_cost_follows_labor(client):
+    cust = login(client, "0551237011")
+    car = _car(client, cust)
+    rewards = client.get("/api/v1/me/rewards", headers=cust, params={"car_id": car}).json()
+    oil = next(r for r in rewards if r["service_name"] == "تغيير زيت المحرك")
+    assert oil["easy"] is True and rewards[0]["easy"] is True
+    assert round(20 * oil["points_per_sar"]) == 200  # 20 SAR labor = 200 points

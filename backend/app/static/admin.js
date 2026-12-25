@@ -68,7 +68,17 @@ const tabs = {
       ["cancel_requests_waiting", "طلبات إلغاء تنتظر"]]));
     const f = s.loyalty_fund;
     view_append(el("h3", "صندوق نقاط الولاء (5% من الورش)"));
-    view_append(table([f], [["inflow", "دخل للصندوق"], ["payouts", "دُفع للورش عن النقاط"], ["balance", "الرصيد"]]));
+    view_append(table([f], [["from_partners", "من الورش والمحلات"], ["from_terbas_bonus", "من ترباس (مكافآت الفئات)"],
+      ["payouts", "دُفع للورش عن النقاط"], ["balance", "الرصيد"]]));
+    view_append(el("p", "كل نقطة يقابلها 0.05 ريال بالصندوق، والنقاط تنتهي بعد سنتين وتبقى قيمتها بالصندوق."));
+  },
+  async rates() {
+    const rows = await api("/admin/rates");
+    const v = view();
+    v.append(el("p", "النسب تنطبق على الطلبات الجديدة بس، وكل طلب قديم يبقى على نسبته."));
+    rows.forEach((r) => v.append(form([["percent", `${r.label} (الحين ${r.percent}%)`, "number"]], "حفظ", async (d) => {
+      await api(`/admin/rates/${r.key}`, { method: "PUT", body: { percent: Number(d.percent) } }); tabs.rates();
+    })));
   },
   async cancels() {
     const rows = await api("/admin/cancel-requests");
@@ -108,12 +118,13 @@ const tabs = {
     const v = view();
     v.append(form([["kind", "النوع", [["workshop", "ورشة"], ["parts", "قطع غيار"], ["tires", "كفرات"], ["batteries", "بطاريات"], ["oils", "زيوت"]]],
       ["legal_name", "الاسم (ما يظهر للعميل)"], ["phone", "جوال الشريك"], ["area_id", "المنطقة", areas.map((a) => [a.id, a.name])],
-      ["map_url", "رابط الموقع (https)"], ["google_rating", "تقييم قوقل", "number"]], "أضف شريك", async (f) => {
+      ["map_url", "رابط الموقع (https)"], ["google_rating", "تقييم قوقل", "number"],
+      ["vat_number", "الرقم الضريبي (15 رقم، اختياري)"], ["cr_number", "السجل التجاري (اختياري)"]], "أضف شريك", async (f) => {
       await api("/admin/partners", { body: { ...f, area_id: Number(f.area_id), google_rating: num(f.google_rating) } });
       tabs.partners();
     }));
     v.append(table(rows, [["code", "الكود"], ["legal_name", "الاسم"], ["kind", "النوع"], ["phone", "الجوال"],
-      ["google_rating", "قوقل"], [(r) => (r.active ? "فعال" : "موقوف"), "الحالة"]], async (r) => {
+      ["google_rating", "قوقل"], [(r) => r.vat_number || "—", "الرقم الضريبي"], [(r) => (r.active ? "فعال" : "موقوف"), "الحالة"]], async (r) => {
       if (confirm((r.active ? "إيقاف " : "تفعيل ") + r.legal_name + "؟")) {
         await api(`/admin/partners/${r.id}/active?active=${!r.active}`, { method: "POST" }); tabs.partners();
       }
@@ -130,7 +141,7 @@ const tabs = {
       tabs.rewards();
     }));
     const bname = Object.fromEntries(brands.map((b) => [b.id, b.name_ar]));
-    v.append(table(rows, [["service_name", "الخدمة"], [(r) => bname[r.brand_id] || "كل الماركات", "الماركة"], ["points_cost", "النقاط"]]));
+    v.append(table(rows, [["service_name", "الخدمة"], [(r) => bname[r.brand_id] || "كل الماركات", "الماركة"], [(r) => (r.points_cost > 1 ? r.points_cost : "حسب سعر الورشة"), "النقاط"]]));
   },
   async promos() {
     view().append(form([["title", "العنوان"], ["body", "النص"]], "أضف عرض للصفحة الرئيسية", async (f) => {
@@ -155,10 +166,19 @@ const tabs = {
   },
 };
 
+const PHOTO_NAMES = { old_before: "القديمة قبل الفك", old_after: "القديمة بعد الفك", new_before: "الجديدة قبل التركيب", new_after: "الجديدة بعد التركيب" };
+
 async function openChat(orderId) {
-  const msgs = await api(`/orders/${orderId}/messages`);
+  const [msgs, order] = await Promise.all([api(`/orders/${orderId}/messages`), api(`/orders/${orderId}`)]);
   const v = view();
   v.append(el("h3", "محادثة الطلب #" + orderId));
+  const photos = Object.entries(order.photos || {});
+  if (photos.length) {
+    const box = el("div", null, { class: "photos" });
+    photos.forEach(([k, url]) => { const f = el("figure"); const img = el("img"); img.src = url; img.alt = PHOTO_NAMES[k] || k;
+      f.append(img, el("figcaption", PHOTO_NAMES[k] || k)); box.append(f); });
+    v.append(el("h4", "صور القطع"), box);
+  }
   if (!msgs.length) v.append(el("p", "ما فيه رسائل"));
   msgs.forEach((m) => v.append(el("div", `${m.from === "customer" ? "العميل" : m.from === "partner" ? "الشريك" : "الإدارة"}: ${m.body}`,
     { class: "msg " + m.from })));

@@ -12,7 +12,8 @@ export class DemoError extends Error {
 const fail = (status: number, msg: string): never => { throw new DemoError(status, msg); };
 
 const S = {
-  commission_workshop: 0.15, commission_shop: 0.1, loyalty_workshop: 0.05, sar_per_point: 10, redemption_share: 0.5,
+  commission_workshop: 0.15, commission_parts_commercial: 0.1, commission_genuine: 0.06, loyalty_workshop: 0.05, loyalty_shop: 0.02,
+  point_value: 0.05, redemption_share: 0.5,
   no_show_limit: 3, no_show_suspend_days: 14,
   fee_to_workshop: 25, fee_to_customer: 35, silver: 3000, platinum: 10000, silver_bonus: 0.1, platinum_bonus: 0.2,
 };
@@ -30,6 +31,7 @@ const byId = (t: string, id: number) => db[t].find((r: Any) => r.id === Number(i
 
 // fuller sample: more workshops and shops, prices for every service
 (function enrich() {
+  Object.assign(db.partners[0], { vat_number: "300000000000003", cr_number: "1010000000" }); // sample VAT-registered workshop
   const extra = [
     ["workshop", "WR-1003", 2, 4.3], ["workshop", "WR-1004", 3, 4.7],
     ["batteries", "BT-1001", 1, 4.4], ["oils", "OL-1001", 1, 4.6],
@@ -88,6 +90,7 @@ const byId = (t: string, id: number) => db[t].find((r: Any) => r.id === Number(i
   const car = { id: newId("cars"), user_id: u.id, brand_id: camry.brand_id, model_id: camry.id, generation_id: null, year: 2020,
     cylinders: 4, fuel: "petrol", color: "أبيض", is_default: true };
   db.cars.push(car);
+  db.points.push({ id: newId("points"), user_id: u.id, points: 450, reason: "طلبات سابقة", order_id: null, created_at: now() });
   const wr = pid("WR-1001");
   const offer = (name: string) => db.offers.find((o: Any) => o.partner_id === wr && byId("services", o.service_def_id).name === name)
     ?? db.offers.find((o: Any) => o.partner_id === wr);
@@ -124,8 +127,10 @@ const tierFor = (spend: number) => spend >= S.platinum ? { tier: "platinum", tie
   : { tier: "normal", tier_name: "عادي", bonus: 0, next_at: S.silver };
 function awardPoints(o: Any) {
   if (o.points_awarded || o.status !== "delivered" || o.payment_status !== "paid") return;
-  if (!o.loyalty_rate) { o.points_awarded = true; return; } // only workshop orders pay into the loyalty fund
-  const pts = Math.floor((o.total * (1 + tierFor(annualSpend(o.user_id)).bonus)) / S.sar_per_point);
+  if (!o.loyalty_rate) { o.points_awarded = true; return; }
+  // points follow what the order paid into the loyalty fund: 1 per SAR at workshops, 1 per 2.5 SAR at shops
+  const base = Math.floor((o.total * o.loyalty_rate) / S.point_value + 1e-9);
+  const pts = base + Math.floor(base * tierFor(annualSpend(o.user_id)).bonus + 1e-9);
   if (pts > 0) db.points.push({ id: newId("points"), user_id: o.user_id, points: pts, reason: `طلب #${o.id}`, order_id: o.id, created_at: now() });
   o.points_awarded = true;
 }
@@ -197,6 +202,7 @@ function orderView(o: Any, role: string) {
     delivery_fee: o.delivery_fee, points_discount: o.points_discount, total: o.total, warranty_days: o.warranty_days,
     car: o.car_summary, appointment_at: o.appointment_at, delivered_at: o.delivered_at, created_at: o.created_at,
     cancel_reason: o.cancel_reason, note: o.customer_note ?? "", no_show: !!o.no_show,
+    photos: o.photos ?? {}, photos_required: needsPhotos(o), has_invoice: o.status === "delivered" && o.payment_status === "paid",
     addons: db.addons.filter((a: Any) => a.order_id === o.id).map(({ id, kind, title, price, reason, status }: Any) => ({ id, kind, title, price, reason, status })),
   };
   const p = byId("partners", o.partner_id);
@@ -221,6 +227,10 @@ function orderView(o: Any, role: string) {
   }
   return d;
 }
+const isPartReplacement = (name: string) =>
+  !["زيت", "ماء", "فريون", "مواقع", "نيتروجين"].some((w) => name.includes(w)) && (name.startsWith("تغيير") || name.includes("تركيب"));
+const needsPhotos = (o: Any) => !!o.offer_id && isPartReplacement(byId("services", byId("offers", o.offer_id).service_def_id).name);
+const PHOTO_KINDS = ["old_before", "old_after", "new_before", "new_after"];
 function loadOrder(id: number) {
   const o = byId("orders", id);
   const ok = o && ((who?.role === "customer" && o.user_id === who.id) || (who?.role === "partner" && o.partner_id === who.id));
@@ -381,10 +391,11 @@ on("POST", "/me/cars/:id/default", ({ p }) => {
 });
 on("GET", "/me/points", () => {
   const uid = needCustomer(), spend = annualSpend(uid);
-  return { balance: pointsBalance(uid), sar_per_point: S.sar_per_point, ...tierFor(spend), annual_spend: spend,
+  return { balance: pointsBalance(uid), next_expiry: null, expire_days: 730,
+    earn_rules: "نقطة عن كل ريال بالورش، ونقطة عن كل 2.5 ريال بالقطع والكفرات والبطاريات والزيوت", ...tierFor(spend), annual_spend: spend,
     log: db.points.filter((e: Any) => e.user_id === uid).reverse().map((e: Any) => ({ points: e.points, reason: e.reason, order_id: e.order_id, at: e.created_at })) };
 });
-const pointValue = () => (S.sar_per_point * S.loyalty_workshop) / (1 + Math.max(S.silver_bonus, S.platinum_bonus));
+const pointValue = () => S.point_value;
 const redemptionPoints = (reward: Any, labor: number) => Math.max(reward.points_cost, Math.ceil((labor * S.redemption_share) / pointValue() - 1e-9));
 function rewardFor(sdId: number, brandId: number) {
   const rs = db.rewards.filter((r: Any) => r.active && r.service_def_id === sdId && (r.brand_id === null || r.brand_id === brandId));
@@ -397,7 +408,9 @@ on("GET", "/me/rewards", ({ q }) => {
   const ids = [...new Set(db.rewards.map((r: Any) => r.service_def_id))] as number[];
   return ids.map((sid) => rewardFor(sid, car.brand_id)).filter(Boolean).map((r: Any) => ({
     reward_id: r.id, service_def_id: r.service_def_id, service_name: byId("services", r.service_def_id).name, points_cost: r.points_cost,
-    points_per_sar: Math.round((S.redemption_share / pointValue()) * 10000) / 10000, balance: bal, affordable: bal >= r.points_cost }));
+    points_per_sar: Math.round((S.redemption_share / pointValue()) * 10000) / 10000, balance: bal, affordable: bal >= r.points_cost,
+    easy: db.easy_rewards.includes(byId("services", r.service_def_id).name) }))
+    .sort((a: Any, b: Any) => Number(b.easy) - Number(a.easy));
 });
 
 // orders
@@ -448,8 +461,12 @@ on("POST", "/orders", ({ b }) => {
     Object.assign(o, { partner_id: partner.id, product_id: pr.id, title: pr.name, parts_price: Math.round(pr.price * o.quantity * 100) / 100,
       warranty_days: pr.warranty_days, delivery_fee: { pickup: 0, to_workshop: S.fee_to_workshop, to_customer: S.fee_to_customer }[opt as "pickup"] });
   }
-  o.commission_rate = partner.kind === "workshop" ? S.commission_workshop : S.commission_shop;
-  o.loyalty_rate = partner.kind === "workshop" ? S.loyalty_workshop : 0;
+  if (partner.kind === "workshop") { o.commission_rate = S.commission_workshop; o.loyalty_rate = S.loyalty_workshop; }
+  else {
+    const genuine = partner.kind !== "parts" || (byId("products", o.product_id)?.grade ?? "").trim() === "أصلي";
+    o.commission_rate = genuine ? S.commission_genuine : S.commission_parts_commercial;
+    o.loyalty_rate = S.loyalty_shop;
+  }
   o.no_show = false; o.confirmed_at = null;
   recompute(o);
   o.id = newId("orders");
@@ -487,6 +504,7 @@ for (const action of Object.keys(steps))
     const o = loadOrder(Number(p[0]));
     const [from, to] = steps[action];
     if (!from.includes(o.status)) fail(409, "ما يمديك تسوي هالخطوة الحين");
+    if (to === "delivered" && needsPhotos(o) && PHOTO_KINDS.some((k) => !(o.photos ?? {})[k])) fail(409, "صوّر القطعة القديمة والجديدة (4 صور) قبل التسليم");
     o.status = to;
     if (action === "confirm") { o.confirmed_at = now(); if (b?.appointment_at) o.appointment_at = b.appointment_at; }
     if (to === "delivered") { o.delivered_at = now(); awardPoints(o); }
@@ -531,6 +549,39 @@ on("POST", "/orders/:id/no-show", ({ p }) => {
     u.suspended_until = new Date(Date.now() + S.no_show_suspend_days * 864e5).toISOString();
   return orderView(o, "partner");
 });
+on("GET", "/orders/:id/invoice", ({ p }) => {
+  const o = loadOrder(Number(p[0]));
+  if (o.status !== "delivered" || o.payment_status !== "paid") fail(404, "الفاتورة تطلع بعد التسليم والدفع");
+  if (!o.invoice) {
+    const pt = byId("partners", o.partner_id);
+    const seq = db.orders.filter((x: Any) => x.invoice && x.partner_id === pt.id).length + 1;
+    const addons = db.addons.filter((a: Any) => a.order_id === o.id && a.status === "accepted");
+    const lx = addons.filter((a: Any) => a.kind === "labor").reduce((s: number, a: Any) => s + a.price, 0);
+    const px = addons.filter((a: Any) => a.kind === "parts").reduce((s: number, a: Any) => s + a.price, 0);
+    const lines: Any[] = [];
+    if (o.offer_id) lines.push({ title: `أجرة يد: ${o.title}`, qty: 1, amount: o.labor_price - lx });
+    if (o.product_id) lines.push({ title: o.title, qty: o.quantity, amount: o.parts_price - px });
+    for (const a of addons) lines.push({ title: (a.kind === "parts" ? "قطعة: " : "شغل إضافي: ") + a.title, qty: 1, amount: a.price });
+    if (o.delivery_fee) lines.push({ title: "توصيل", qty: 1, amount: o.delivery_fee });
+    if (o.points_discount) lines.push({ title: "خصم نقاط الولاء", qty: 1, amount: -o.points_discount });
+    const taxed = !!pt.vat_number, total = o.total, vat = taxed ? Math.round((total * 15 / 115) * 100) / 100 : 0;
+    const when = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    o.invoice = { number: `${pt.code}-${String(seq).padStart(6, "0")}`, kind: taxed ? "simplified_tax" : "receipt",
+      title: taxed ? "فاتورة ضريبية مبسطة" : "إيصال", seller_name: pt.legal_name, seller_vat: pt.vat_number ?? "", seller_cr: pt.cr_number ?? "",
+      issued_at: when, order_id: o.id, car: o.car_summary, payment_method: o.payment_method, lines,
+      total_excl_vat: Math.round((total - vat) * 100) / 100, vat_rate: taxed ? 0.15 : 0, vat_amount: vat, total,
+      qr: taxed ? zatcaQr(pt.legal_name, pt.vat_number, when, total, vat) : "", platform: "صادرة عبر منصة ترباس نيابة عن البائع" };
+  }
+  return o.invoice;
+});
+function zatcaQr(seller: string, vatNo: string, when: string, total: number, vat: number) {
+  const enc = new TextEncoder();
+  const bytes: number[] = [];
+  [seller, vatNo, when, total.toFixed(2), vat.toFixed(2)].forEach((v, i) => { const b = enc.encode(v); bytes.push(i + 1, b.length, ...b); });
+  let bin = "";
+  bytes.forEach((b) => (bin += String.fromCharCode(b)));
+  return btoa(bin);
+}
 const msgOut = (m: Any) => ({ id: m.id, from: m.sender_role, body: m.body, at: m.created_at });
 on("GET", "/orders/:id/messages", ({ p }) => {
   const o = loadOrder(Number(p[0]));
@@ -707,8 +758,16 @@ on("POST", "/partner/products/:id/duplicate", ({ p }) => {
   db.products.push(y);
   return { id: y.id };
 });
-export function demoImage(productId: number, uri: string) {
-  ownProduct(productId).image_url = uri;
+export function demoImage(path: string, uri: string) {
+  const parts = path.split("/").filter(Boolean);
+  if (parts[0] === "orders") { // /orders/{id}/photos/{kind}
+    needPartner();
+    const o = loadOrder(Number(parts[1]));
+    if (!["confirmed", "in_progress", "delivered"].includes(o.status)) fail(409, "الصور تكون لطلب مقبول");
+    o.photos = { ...(o.photos ?? {}), [parts[3]]: uri };
+    return { image_url: uri };
+  }
+  ownProduct(Number(parts[2])).image_url = uri;
   return { image_url: uri };
 }
 

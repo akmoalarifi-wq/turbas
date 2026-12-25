@@ -33,20 +33,86 @@ def tier_for(spend: float) -> dict:
     return {"tier": "normal", "tier_name": "عادي", "bonus": 0.0, "next_at": s.tier_silver_min}
 
 
+def expire_points(db: Session, user_id: int) -> None:
+    """Points expire two years after they're earned. Spending uses the oldest points first,
+    so whatever is left of a lot older than two years is written off (it stays in the fund)."""
+    from .models import PointsEntry
+    s = get_settings()
+    rows = db.scalars(select(PointsEntry).where(PointsEntry.user_id == user_id).order_by(PointsEntry.created_at,
+                                                                                         PointsEntry.id)).all()
+    used = sum(-e.points for e in rows if e.points < 0)
+    cutoff = utcnow() - timedelta(days=s.points_expire_days)
+    expired = 0
+    for e in rows:
+        if e.points <= 0:
+            continue
+        take = min(used, e.points)
+        used -= take
+        left = e.points - take
+        if left > 0 and e.created_at < cutoff:
+            expired += left
+    if expired:
+        db.add(PointsEntry(user_id=user_id, points=-expired, kind="expire", reason="انتهت صلاحية نقاط"))
+        db.flush()
+
+
 def points_balance(db: Session, user_id: int) -> int:
+    expire_points(db, user_id)
     return int(db.scalar(select(func.coalesce(func.sum(PointsEntry.points), 0)).where(
         PointsEntry.user_id == user_id)) or 0)
 
 
-def loyalty_for(kind: str) -> float:
-    return get_settings().loyalty_rate_workshop if kind == "workshop" else 0.0
+def next_expiry(db: Session, user_id: int) -> dict | None:
+    """The soonest points to expire and when, so the app can remind the customer."""
+    s = get_settings()
+    rows = db.scalars(select(PointsEntry).where(PointsEntry.user_id == user_id).order_by(PointsEntry.created_at,
+                                                                                         PointsEntry.id)).all()
+    used = sum(-e.points for e in rows if e.points < 0)
+    for e in rows:
+        if e.points <= 0:
+            continue
+        take = min(used, e.points)
+        used -= take
+        if e.points - take > 0:
+            return {"points": e.points - take, "on": (e.created_at + timedelta(days=s.points_expire_days)).date().isoformat()}
+    return None
+
+
+RATE_KEYS = {
+    "commission_workshop": "عمولة ترباس على الورش",
+    "loyalty_workshop": "نقاط الولاء من الورش",
+    "commission_parts_commercial": "عمولة ترباس على القطع التجارية",
+    "commission_genuine": "عمولة ترباس على القطع الأصلية والكفرات والبطاريات والزيوت",
+    "loyalty_shop": "نقاط الولاء من المحلات",
+}
+
+
+def rates(db: Session) -> dict[str, float]:
+    from .models import RateSetting
+    s = get_settings()
+    out = {"commission_workshop": s.commission_workshop, "loyalty_workshop": s.loyalty_rate_workshop,
+           "commission_parts_commercial": s.commission_parts_commercial, "commission_genuine": s.commission_genuine,
+           "loyalty_shop": s.loyalty_shop}
+    for r in db.scalars(select(RateSetting)):
+        if r.key in out:
+            out[r.key] = r.value
+    return out
+
+
+def order_rates(db: Session, partner_kind: str, product=None) -> tuple[float, float]:
+    """(Terbas commission, loyalty fund share) for a new order.
+    Workshops: 15% + 5%. Commercial parts: 10% + 2%. Genuine parts, tires, batteries, oils: 6% + 2%."""
+    r = rates(db)
+    if partner_kind == "workshop":
+        return r["commission_workshop"], r["loyalty_workshop"]
+    genuine = partner_kind != "parts" or (product is not None and (product.grade or "").strip() == "أصلي")
+    return (r["commission_genuine"] if genuine else r["commission_parts_commercial"]), r["loyalty_shop"]
 
 
 def point_value() -> float:
-    """What one point is backed by in the loyalty fund, at the highest tier bonus.
-    Every point comes from at least this much paid in, so payouts can't outgrow the fund."""
-    s = get_settings()
-    return s.sar_per_point * s.loyalty_rate_workshop / (1 + max(s.tier_silver_bonus, s.tier_platinum_bonus))
+    """SAR in the loyalty fund behind each point. Points are earned in proportion to what an order pays into
+    the fund (tier bonus points are paid in by Terbas), so the fund can always pay what customers redeem."""
+    return get_settings().point_value_sar
 
 
 def redemption_points(db: Session, reward: Reward, labor_price: float) -> int:
@@ -56,20 +122,22 @@ def redemption_points(db: Session, reward: Reward, labor_price: float) -> int:
 
 
 def award_points_if_due(db: Session, order: Order) -> int:
-    """Points are earned once, when a workshop order is delivered AND paid.
-    Only workshop orders pay into the loyalty fund, so only they earn points."""
+    """Points are earned once, when an order is delivered AND paid, in proportion to what it paid into the fund:
+    1 point per SAR at the workshops' 5%, 1 per 2.5 SAR at the shops' 2%. Tier bonus points come on top,
+    paid into the fund from Terbas's commission."""
     if order.points_awarded or order.status != "delivered" or order.payment_status != "paid":
         return 0
     order.points_awarded = True
     if order.loyalty_rate <= 0:
         return 0
-    base = math.floor(order.total / get_settings().sar_per_point)
+    base = math.floor(order.total * order.loyalty_rate / point_value() + 1e-9)
     if base <= 0:
         return 0
-    bonus = tier_for(annual_spend(db, order.user_id, exclude_order_id=order.id))["bonus"]
-    pts = math.floor(base * (1 + bonus) + 1e-9)
-    db.add(PointsEntry(user_id=order.user_id, points=pts, reason="طلب مكتمل", order_id=order.id))
-    return pts
+    db.add(PointsEntry(user_id=order.user_id, points=base, kind="earn", reason="طلب مكتمل", order_id=order.id))
+    bonus = math.floor(base * tier_for(annual_spend(db, order.user_id, exclude_order_id=order.id))["bonus"] + 1e-9)
+    if bonus > 0:
+        db.add(PointsEntry(user_id=order.user_id, points=bonus, kind="bonus", reason="مكافأة الفئة", order_id=order.id))
+    return base + bonus
 
 
 def reward_for(db: Session, service_def_id: int, brand_id: int) -> Reward | None:
@@ -124,7 +192,7 @@ def area_names(db: Session) -> dict[int, str]:
     return {a.id: a.name for a in db.scalars(select(Area))}
 
 
-def commission_for(kind: str) -> float:
+def commission_for(kind: str) -> float:  # kept for old callers; new orders use order_rates
     s = get_settings()
     return s.commission_workshop if kind == "workshop" else s.commission_shop
 
@@ -181,11 +249,16 @@ def best_offer_for_car(db: Session, partner_id: int, service_def_id: int, car) -
 
 def loyalty_fund(db: Session) -> dict:
     from .models import Redemption
+    from .models import PointsEntry
     paid = select(Order).where(Order.status == "delivered", Order.payment_status == "paid").subquery()
-    inflow = float(db.scalar(select(func.coalesce(func.sum(paid.c.total * paid.c.loyalty_rate), 0))) or 0)
+    from_partners = float(db.scalar(select(func.coalesce(func.sum(paid.c.total * paid.c.loyalty_rate), 0))) or 0)
+    bonus_pts = int(db.scalar(select(func.coalesce(func.sum(PointsEntry.points), 0)).where(PointsEntry.kind == "bonus")) or 0)
+    from_terbas = bonus_pts * point_value()  # tier bonus points, paid in by Terbas
+    inflow = from_partners + from_terbas
     payouts = float(db.scalar(select(func.coalesce(func.sum(Redemption.platform_payout), 0)).join(
         Order, Order.id == Redemption.order_id).where(Order.status == "delivered")) or 0)
-    return {"inflow": round(inflow, 2), "payouts": round(payouts, 2), "balance": round(inflow - payouts, 2)}
+    return {"inflow": round(inflow, 2), "from_partners": round(from_partners, 2), "from_terbas_bonus": round(from_terbas, 2),
+            "payouts": round(payouts, 2), "balance": round(inflow - payouts, 2)}
 
 
 # ---------- reliability: cancellations after accepting, late jobs, no-shows ----------

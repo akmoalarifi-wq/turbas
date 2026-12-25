@@ -33,10 +33,13 @@ def seed_catalog(db: Session) -> None:
             if not db.scalar(select(Category).where(Category.slug == lslug)):
                 db.add(Category(slug=lslug, name=lname, parent_id=root.id, sort=j))
     db.flush()
+    for sd in db.scalars(select(ServiceDef)):
+        sd.part_replacement = D.is_part_replacement(sd.name)
     for leaf, name, desc, inc, exc in D.SERVICES:
         if not db.scalar(select(ServiceDef).where(ServiceDef.name == name)):
             cat = db.scalar(select(Category).where(Category.slug == leaf))
-            db.add(ServiceDef(category_id=cat.id, name=name, description=desc, includes=inc, excludes=exc))
+            db.add(ServiceDef(category_id=cat.id, name=name, description=desc, includes=inc, excludes=exc,
+                              part_replacement=D.is_part_replacement(name)))
     for i, (ar, en, models) in enumerate(D.VEHICLES, 1):
         b = db.scalar(select(VehicleBrand).where(VehicleBrand.name_ar == ar))
         if not b:

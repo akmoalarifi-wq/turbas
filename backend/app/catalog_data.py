@@ -381,7 +381,16 @@ SERVICES = [
 ]
 
 # Labor-only services redeemable with points (he named these two). Costs are placeholders to set in admin.
-DEFAULT_REWARDS = [("تغيير فحمات أمامية", 100), ("تصفية مكينة", 150)]
+# Services customers can get free with points. The real cost follows the workshop's labor price
+# (labor x 50% / 0.05 SAR per point, so 100 SAR labor = 1,000 points); the number here is only a floor.
+# Cheap jobs are on the list so customers can use points early.
+DEFAULT_REWARDS = [("تغيير فحمات أمامية", 1), ("تصفية مكينة", 1), ("تغيير زيت المحرك", 1), ("ترصيص كفرات", 1),
+                   ("تبديل مواقع الكفرات", 1), ("إصلاح بنشر", 1), ("قراءة أكواد الأعطال", 1), ("تعبئة نيتروجين", 1),
+                   ("وزن وميزان", 1), ("فحص مكيف", 1), ("فحص وتركيب بطارية", 1), ("تغيير فلتر هواء أو مكيف", 1),
+                   ("تغيير فلتر بنزين", 1), ("تغيير بواجي", 1)]
+# quick jobs shown first as easy rewards to reach
+EASY_REWARDS = {"تغيير زيت المحرك", "تبديل مواقع الكفرات", "ترصيص كفرات", "إصلاح بنشر", "تعبئة نيتروجين",
+                "تغيير فلتر هواء أو مكيف", "فحص وتركيب بطارية", "قراءة أكواد الأعطال"}
 
 # Reference lists for shop dashboards and filters.
 TIRE_BRANDS = ["ميشلان", "بريدجستون", "كونتيننتال", "بيريلي", "جوديير", "يوكوهاما", "دنلوب", "تويو", "هانكوك",
@@ -412,3 +421,10 @@ BRAND_GROUP = {
                                "Peugeot")},
     **{b: "chinese" for b in ("Changan", "Geely", "MG", "Haval", "Tank", "Chery", "Jetour", "GAC", "BYD")},
 }
+
+
+def is_part_replacement(service_name: str) -> bool:
+    """Swapping a physical part (not a fluid, not moving tires around): photos are required."""
+    if any(w in service_name for w in ("زيت", "ماء", "فريون", "مواقع", "نيتروجين")):
+        return False
+    return service_name.startswith("تغيير") or "تركيب" in service_name

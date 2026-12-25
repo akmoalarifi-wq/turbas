@@ -10,11 +10,12 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import (
-    Area, CancelRequest, Message, Order, Partner, PointsEntry, Product, Promotion, Redemption, Report, Reward, ServiceDef,
+    Area, CancelRequest, Message, Order, Partner, PointsEntry, Product, Promotion, RateSetting, Redemption, Report, Reward,
+    ServiceDef,
     User, WarrantyReview, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
-from ..services import apply_no_show_rule, loyalty_fund
+from ..services import RATE_KEYS, apply_no_show_rule, loyalty_fund, rates
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
@@ -28,6 +29,8 @@ class PartnerIn(BaseModel):
     area_id: int
     map_url: str = Field(default="", max_length=300, pattern=r"^(https://.*)?$")
     google_rating: float | None = Field(default=None, ge=1, le=5)
+    vat_number: str = Field(default="", pattern=r"^(3\d{13}3)?$")  # Saudi VAT numbers: 15 digits, start and end with 3
+    cr_number: str = Field(default="", max_length=20, pattern=r"^\d*$")
 
 
 class AreaIn(BaseModel):
@@ -66,6 +69,30 @@ def stats(db: Session = Depends(get_db)):
     }
 
 
+@router.get("/rates")
+def get_rates(db: Session = Depends(get_db)):
+    r = rates(db)
+    return [{"key": k, "label": label, "percent": round(r[k] * 100, 2)} for k, label in RATE_KEYS.items()]
+
+
+class RateIn(BaseModel):
+    percent: float = Field(ge=0, le=40)
+
+
+@router.put("/rates/{key}")
+def set_rate(key: str, body: RateIn, db: Session = Depends(get_db)):
+    """Applies to new orders only; each order keeps the rates it was made with."""
+    if key not in RATE_KEYS:
+        raise HTTPException(404, "غير موجود")
+    row = db.get(RateSetting, key)
+    if row:
+        row.value = body.percent / 100
+    else:
+        db.add(RateSetting(key=key, value=body.percent / 100))
+    db.commit()
+    return get_rates(db)
+
+
 @router.get("/cancel-requests")
 def cancel_requests(db: Session = Depends(get_db)):
     out = []
@@ -98,7 +125,7 @@ def decide_cancel(req_id: int, body: DecisionIn, db: Session = Depends(get_db)):
                 pr.stock += o.quantity
         red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
         if red:
-            db.add(PointsEntry(user_id=o.user_id, points=red.points, reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+            db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
         if o.payment_status == "paid":
             o.payment_status = "refund_pending"
     db.commit()
@@ -134,7 +161,8 @@ def undo_no_show(order_id: int, db: Session = Depends(get_db)):
 @router.get("/partners")
 def partners(db: Session = Depends(get_db)):
     return [{"id": p.id, "code": p.code, "kind": p.kind, "legal_name": p.legal_name, "phone": p.phone,
-             "area_id": p.area_id, "google_rating": p.google_rating, "active": p.active}
+             "area_id": p.area_id, "google_rating": p.google_rating, "active": p.active, "vat_number": p.vat_number,
+             "cr_number": p.cr_number}
             for p in db.scalars(select(Partner).order_by(Partner.id))]
 
 
@@ -148,7 +176,8 @@ def add_partner(body: PartnerIn, db: Session = Depends(get_db)):
         raise HTTPException(422, "المنطقة غير موجودة")
     n = db.scalar(select(func.count()).select_from(Partner).where(Partner.kind == body.kind)) + 1
     p = Partner(kind=body.kind, code=f"{PREFIX[body.kind]}-{1000 + n}", legal_name=body.legal_name.strip(),
-                phone=phone, area_id=body.area_id, map_url=body.map_url, google_rating=body.google_rating)
+                phone=phone, area_id=body.area_id, map_url=body.map_url, google_rating=body.google_rating,
+                vat_number=body.vat_number, cr_number=body.cr_number)
     db.add(p)
     try:
         db.commit()

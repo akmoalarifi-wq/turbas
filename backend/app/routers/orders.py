@@ -3,7 +3,7 @@ import math
 from datetime import datetime, timedelta
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -12,13 +12,14 @@ from .. import push
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
-    CancelRequest, Car, Message, Offer, Order, OrderAddon, Partner, PointsEntry, Product, Redemption, Report, Review,
-    ServiceDef, User,
-    WarrantyReview, utcnow,
+    CancelRequest, Car, Message, Offer, Order, OrderAddon, OrderPhoto, Partner, PointsEntry, Product, Redemption, Report, Review,
+    ServiceDef, User, WarrantyReview, utcnow,
 )
+from ..invoices import invoice_out, issue_invoice
+from ..storage import MAX_BYTES, get_storage, sniff
 from ..security import Principal, current_principal, require_customer, require_partner
 from ..services import (
-    apply_no_show_rule, award_points_if_due, best_offer_for_car, car_summary, commission_for, loyalty_for, mask_contacts,
+    apply_no_show_rule, award_points_if_due, best_offer_for_car, car_summary, mask_contacts, order_rates,
     points_balance, redemption_points, reward_for,
 )
 
@@ -69,6 +70,11 @@ def _view(db: Session, o: Order, role: str) -> dict:
         "delivered_at": o.delivered_at and o.delivered_at.isoformat(), "created_at": o.created_at.isoformat(),
         "cancel_reason": o.cancel_reason, "note": o.customer_note, "no_show": o.no_show,
     }
+    st = get_storage()
+    d["photos"] = {ph.kind: st.url(ph.image_key) for ph in db.scalars(select(OrderPhoto).where(OrderPhoto.order_id == o.id)
+                                                                       .order_by(OrderPhoto.id))}
+    d["photos_required"] = _needs_photos(db, o)
+    d["has_invoice"] = o.status == "delivered" and o.payment_status == "paid"
     d["addons"] = [{"id": a.id, "kind": a.kind, "title": a.title, "price": a.price, "reason": a.reason,
                     "status": a.status} for a in db.scalars(select(OrderAddon).where(OrderAddon.order_id == o.id)
                                                             .order_by(OrderAddon.id))]
@@ -176,14 +182,13 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         o.warranty_days = pr.warranty_days
         o.delivery_fee = {"pickup": 0, "to_workshop": s.delivery_fee_to_workshop,
                           "to_customer": s.delivery_fee_to_customer}[body.delivery_option]
-    o.commission_rate = commission_for(partner.kind)
-    o.loyalty_rate = loyalty_for(partner.kind)
+    o.commission_rate, o.loyalty_rate = order_rates(db, partner.kind, pr if body.product_id else None)
     o.total = round(o.labor_price + o.parts_price + o.delivery_fee - o.points_discount, 2)
     db.add(o)
     db.flush()
     if redemption:
         reward, payout, cost = redemption
-        db.add(PointsEntry(user_id=p.id, points=-cost, reason="استبدال نقاط", order_id=o.id))
+        db.add(PointsEntry(user_id=p.id, points=-cost, kind="spend", reason="استبدال نقاط", order_id=o.id))
         db.add(Redemption(user_id=p.id, reward_id=reward.id, order_id=o.id, points=cost,
                           platform_payout=round(payout, 2)))
     db.commit()
@@ -244,6 +249,8 @@ def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "
     allowed_from, to = TRANSITIONS[action]
     if o.status not in allowed_from:
         raise HTTPException(409, "ما يمديك تسوي هالخطوة الحين")
+    if to == "delivered" and _needs_photos(db, o) and _missing_photos(db, o):
+        raise HTTPException(409, "صوّر القطعة القديمة والجديدة (4 صور) قبل التسليم")
     o.status = to
     if action == "confirm":
         o.confirmed_at = utcnow()
@@ -309,7 +316,7 @@ def cancel(order_id: int, body: CancelIn, p: Principal = Depends(current_princip
             pr.stock += o.quantity
     red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
     if red:
-        db.add(PointsEntry(user_id=o.user_id, points=red.points, reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+        db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
     if o.payment_status == "paid":
         o.payment_status = "refund_pending"
     db.commit()
@@ -347,11 +354,61 @@ def mark_no_show(order_id: int, bg: BackgroundTasks, p: Principal = Depends(requ
     o.status, o.cancelled_by, o.no_show, o.cancel_reason = "cancelled", "partner", True, "العميل ما حضر"
     red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
     if red:
-        db.add(PointsEntry(user_id=o.user_id, points=red.points, reason="إرجاع نقاط طلب ملغي", order_id=o.id))
+        db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
     db.flush()
     apply_no_show_rule(db, db.get(User, o.user_id))
     db.commit()
     _notify(bg, db, "customer", o.user_id, "سجلت الورشة إنك ما حضرت", f"{o.title}. لو فيه خطأ كلم الدعم الفني.", o.id)
+    return _view(db, o, "partner")
+
+
+# ---------- invoice and photos ----------
+@router.get("/{order_id}/invoice")
+def get_invoice(order_id: int, p: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    o = _load(db, order_id, p)
+    inv = issue_invoice(db, o)
+    if not inv:
+        raise HTTPException(404, "الفاتورة تطلع بعد التسليم والدفع")
+    db.commit()
+    return invoice_out(inv, o)
+
+
+PHOTO_KINDS = ("old_before", "old_after", "new_before", "new_after")
+
+
+def _needs_photos(db: Session, o: Order) -> bool:
+    if not o.offer_id:
+        return False
+    off = db.get(Offer, o.offer_id)
+    sd = off and db.get(ServiceDef, off.service_def_id)
+    return bool(sd and sd.part_replacement)
+
+
+def _missing_photos(db: Session, o: Order) -> list[str]:
+    have = set(db.scalars(select(OrderPhoto.kind).where(OrderPhoto.order_id == o.id)))
+    return [k for k in PHOTO_KINDS if k not in have]
+
+
+@router.post("/{order_id}/photos/{kind}", status_code=201)
+async def add_photo(order_id: int, kind: Literal["old_before", "old_after", "new_before", "new_after"], file: UploadFile,
+                    p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """Part replacement proof: old part on the car, old part off, new part before fitting, new part fitted.
+    Taking one again replaces it. The customer and Terbas can see them."""
+    o = _load(db, order_id, p)
+    if o.status not in ("confirmed", "in_progress", "delivered"):
+        raise HTTPException(409, "الصور تكون لطلب مقبول")
+    data = await file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "الصورة أكبر من 2 ميجا")
+    ext = sniff(data)
+    if not ext:
+        raise HTTPException(415, "الصورة لازم تكون JPG أو PNG أو WEBP")
+    st = get_storage()
+    old = db.scalar(select(OrderPhoto).where(OrderPhoto.order_id == o.id, OrderPhoto.kind == kind))
+    if old:
+        db.delete(old)
+    db.add(OrderPhoto(order_id=o.id, kind=kind, image_key=st.put(data, ext)))
+    db.commit()
     return _view(db, o, "partner")
 
 

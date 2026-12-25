@@ -38,7 +38,7 @@
         "expo-image-picker",
         {
           "photosPermission": "ترباس يحتاج الوصول لصورك عشان ترفع صور منتجاتك.",
-          "cameraPermission": false,
+          "cameraPermission": "ترباس للأعمال يحتاج الكاميرا عشان تصور القطعة القديمة والجديدة للعميل.",
           "microphonePermission": false
         }
       ]

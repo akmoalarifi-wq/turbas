@@ -1,7 +1,8 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
-import { Linking, ScrollView, View } from "react-native";
-import { api, sar, STATUS } from "../../lib/api";
+import * as ImagePicker from "expo-image-picker";
+import { Image, Linking, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { api, mediaUrl, sar, STATUS, uploadImage } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Button, C, Card, Chip, ErrorText, Input, Loading, Screen, T } from "../../components/ui";
 
@@ -9,9 +10,12 @@ type Order = { id: number; title: string; status: string; payment_status: string
   provider_code: string; provider_map_url?: string; warranty_days: number; can_review: boolean;
   can_review_warranty: boolean; points_discount: number; payment_method: string;
   customer_name?: string; commission?: number; loyalty?: number; no_show?: boolean;
-  cancel_request?: { status: string; reason: string; note: string } | null; cancel_reason?: string; points_payout_from_terbas?: number; delivery_address?: string;
+  cancel_request?: { status: string; reason: string; note: string } | null; cancel_reason?: string;
+  photos: Record<string, string>; photos_required: boolean; has_invoice: boolean; points_payout_from_terbas?: number; delivery_address?: string;
   addons: Addon[]; note?: string };
 type Addon = { id: number; kind: "labor" | "parts"; title: string; price: number; reason: string; status: string };
+const PHOTO_SLOTS = [["old_before", "القديمة على السيارة"], ["old_after", "القديمة بعد الفك"],
+  ["new_before", "الجديدة قبل التركيب"], ["new_after", "الجديدة بعد التركيب"]] as const;
 const ADDON_STATUS: Record<string, string> = { pending: "تنتظر موافقتك", accepted: "موافق عليها", rejected: "مرفوضة" };
 
 function Rate({ label, v, set }: { label: string; v: number; set: (n: number) => void }) {
@@ -35,6 +39,7 @@ export default function OrderScreen() {
   const [reported, setReported] = useState(false);
   const [adding, setAdding] = useState(false);
   const [noShowAsk, setNoShowAsk] = useState(false);
+  const [busyPhoto, setBusyPhoto] = useState(false);
   const [cancelAsk, setCancelAsk] = useState(false);
   const [cancelWhy, setCancelWhy] = useState("");
   const [addon, setAddon] = useState({ kind: "parts", title: "", price: "", reason: "" });
@@ -51,7 +56,23 @@ export default function OrderScreen() {
     try { await fn(); await load(); } catch (e: any) { setErr(e.message); }
   };
 
+  const takePhoto = async (kind: string) => {
+    setErr(null);
+    // the camera on a phone; the browser demo picks a file instead
+    const opts = { mediaTypes: ["images"] as ImagePicker.MediaType[], quality: 0.6 };
+    if (Platform.OS !== "web") {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) return setErr("اسمح للتطبيق يستخدم الكاميرا من الإعدادات");
+    }
+    const r = Platform.OS === "web" ? await ImagePicker.launchImageLibraryAsync(opts) : await ImagePicker.launchCameraAsync(opts);
+    if (r.canceled) return;
+    setBusyPhoto(true);
+    try { await uploadImage(`/orders/${id}/photos/${kind}`, r.assets[0].uri, r.assets[0].mimeType ?? "image/jpeg"); await load(); }
+    catch (e: any) { setErr(e.message); } finally { setBusyPhoto(false); }
+  };
+
   if (!o) return <Loading />;
+  const missing = o.photos_required ? PHOTO_SLOTS.map(([k]) => k).filter((k) => !o.photos[k]) : [];
   return (
     <Screen>
       <ScrollView>
@@ -63,7 +84,10 @@ export default function OrderScreen() {
         {isPartner && <T muted>العمولة {sar(o.commission ?? 0)}{o.loyalty ? ` · نقاط الولاء ${sar(o.loyalty)}` : ""}{o.points_payout_from_terbas ? ` · ترباس يدفع لك ${sar(o.points_payout_from_terbas)} عن النقاط` : ""} · الدفع {o.payment_status === "paid" ? "مستلم" : "غير مستلم"}</T>}
         {isPartner && o.status === "pending_confirm" && <Button title="قبول الطلب" onPress={() => act(() => api(`/orders/${id}/confirm`, { body: {} }))} />}
         {isPartner && o.status === "confirmed" && <Button title="بدأ الشغل" onPress={() => act(() => api(`/orders/${id}/start`, { method: "POST" }))} />}
-        {isPartner && ["confirmed", "in_progress"].includes(o.status) && <Button title="تم التسليم" onPress={() => act(() => api(`/orders/${id}/deliver`, { method: "POST" }))} />}
+        {isPartner && ["confirmed", "in_progress"].includes(o.status) && <Button title="تم التسليم" disabled={missing.length > 0}
+          onPress={() => act(() => api(`/orders/${id}/deliver`, { method: "POST" }))} />}
+        {isPartner && ["confirmed", "in_progress"].includes(o.status) && missing.length > 0 &&
+          <T muted>صوّر القطعة القديمة والجديدة تحت (باقي {missing.length}) عشان تقدر تسلّم.</T>}
         {isPartner && o.payment_method === "cash" && o.payment_status === "unpaid" && o.status !== "cancelled" &&
           <Button kind="ghost" title="استلمت المبلغ كاش" onPress={() => act(() => api(`/orders/${id}/cash-received`, { method: "POST" }))} />}
         {!!o.delivery_address && <T muted>التوصيل إلى: {o.delivery_address}</T>}
@@ -148,6 +172,29 @@ export default function OrderScreen() {
           <Button kind="danger" title="احتجت وماطلوا" onPress={() => act(() => api(`/orders/${id}/warranty-review`, { body: { needed_warranty: true, honored: false } }))} />
         </Card>
       )}
+      {(o.photos_required || Object.keys(o.photos).length > 0) && (
+        <Card>
+          <T bold>صور القطع</T>
+          <T muted>{isPartner ? "اضغط على كل خانة وصوّر. الصور تطلع للعميل ولترباس." : "صور من الورشة للقطعة القديمة والجديدة، عشان تتطمن على شغلك."}</T>
+          <View style={{ flexDirection: "row-reverse", flexWrap: "wrap", justifyContent: "space-between" }}>
+            {PHOTO_SLOTS.map(([k, label]) => {
+              const url = o.photos[k];
+              const canTake = isPartner && ["confirmed", "in_progress", "delivered"].includes(o.status);
+              return (
+                <Pressable key={k} disabled={!canTake || busyPhoto} onPress={() => takePhoto(k)}
+                  style={{ width: "48%", aspectRatio: 4 / 3, marginVertical: 4, borderRadius: 10, borderWidth: 1, borderColor: C.border,
+                    backgroundColor: "#F0F3F7", alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
+                  {url ? <Image source={{ uri: mediaUrl(url)! }} style={{ width: "100%", height: "100%" }} />
+                    : <Text style={{ fontSize: 26 }}>{canTake ? "📷" : "—"}</Text>}
+                  <Text style={{ position: "absolute", bottom: 0, left: 0, right: 0, backgroundColor: "rgba(0,0,0,0.55)", color: "#fff",
+                    fontSize: 12, textAlign: "center", paddingVertical: 2 }}>{label}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </Card>
+      )}
+      {o.has_invoice && <Button kind="ghost" title="🧾 الفاتورة" onPress={() => router.push({ pathname: "/invoice/[id]", params: { id: o.id } })} />}
       <Button title={isPartner ? "💬 المحادثة مع العميل" : "💬 المحادثة مع الورشة"}
         onPress={() => router.push({ pathname: "/chat/[id]", params: { id: o.id } })} />
       <ErrorText msg={err} />

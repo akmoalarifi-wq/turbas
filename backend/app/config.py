@@ -36,11 +36,15 @@ class Settings(BaseSettings):
     review_code: str = ""
     session_ttl_days: int = 30
 
+    # default rates; the admin can change them (rate_settings table). Each order keeps the rates it was made with.
     commission_workshop: float = 0.15
-    commission_shop: float = 0.10  # parts, tires, batteries, oils
-    sar_per_point: int = 10
+    commission_parts_commercial: float = 0.10  # commercial / aftermarket spare parts
+    commission_genuine: float = 0.06  # genuine (OEM) parts, tires, batteries, oils
+    loyalty_shop: float = 0.02  # shops' share into the loyalty fund
+    point_value_sar: float = 0.05  # each point is backed by this much in the loyalty fund (1 point per SAR at workshops)
+    points_expire_days: int = 730  # points expire two years after they're earned
     redemption_platform_share: float = 0.5  # the loyalty fund pays the workshop 50% of a redeemed service's labor
-    loyalty_rate_workshop: float = 0.05  # extra share of workshop orders that goes into the shared loyalty fund
+    loyalty_rate_workshop: float = 0.05  # workshops' share into the shared loyalty fund
     no_show_limit: int = 3  # no-shows within no_show_window_days suspend ordering
     no_show_window_days: int = 90
     no_show_suspend_days: int = 14

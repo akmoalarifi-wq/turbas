@@ -37,6 +37,7 @@ export default function RootLayout() {
         <Stack.Screen name="chat/[id]" options={{ title: "المحادثة" }} />
         <Stack.Screen name="support" options={{ title: "الدعم الفني" }} />
         <Stack.Screen name="cars" options={{ title: "سياراتي" }} />
+        <Stack.Screen name="invoice/[id]" options={{ title: "الفاتورة" }} />
         <Stack.Screen name="+not-found" options={{ headerShown: false }} />
       </Stack>
     </AuthProvider>

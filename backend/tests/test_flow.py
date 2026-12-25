@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app import db as dbmod
 from app.models import Order
-from tests.conftest import login
+from tests.conftest import add_part_photos, login
 
 
 def _car(c, h, brand="Toyota"):
@@ -55,10 +55,15 @@ def test_full_order_points_review_and_chat(client):
     assert client.post(f"/api/v1/orders/{oid}/review", headers=cust,
                        json={"dealing": 5, "quality": 5, "timeliness": 4}).status_code == 409  # not delivered yet
     client.post(f"/api/v1/orders/{oid}/start", headers=part)
-    client.post(f"/api/v1/orders/{oid}/deliver", headers=part)
+    # brake pads are a part replacement: no delivery without the 4 photos
+    assert client.post(f"/api/v1/orders/{oid}/deliver", headers=part).status_code == 409
+    add_part_photos(client, part, oid)
+    seen = client.get(f"/api/v1/orders/{oid}", headers=cust).json()
+    assert seen["photos_required"] is True and set(seen["photos"]) == {"old_before", "old_after", "new_before", "new_after"}
+    assert client.post(f"/api/v1/orders/{oid}/deliver", headers=part).status_code == 200
     assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == 0  # unpaid: no points yet
     assert client.post(f"/api/v1/orders/{oid}/cash-received", headers=part).status_code == 200
-    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == int(offer["price"] // 10)
+    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == int(offer["price"])  # 1 point per SAR at workshops
     assert client.post(f"/api/v1/orders/{oid}/review", headers=cust,
                        json={"dealing": 5, "quality": 5, "timeliness": 4}).status_code == 201
 
@@ -89,12 +94,12 @@ def test_tiers_bonus(client):
         for step in ("confirm", "start", "deliver", "cash-received"):
             client.post(f"/api/v1/orders/{oid}/{step}", headers=part)
     pts = client.get("/api/v1/me/points", headers=cust).json()
-    # first 2500 at normal (250), second 2500 still normal (spend before it 2500 < 3000) -> 500
-    assert pts["balance"] == 500 and pts["tier"] == "silver"
+    # first 2500 at normal (2500), second 2500 still normal (spend before it 2500 < 3000) -> 5000
+    assert pts["balance"] == 5000 and pts["tier"] == "silver"
     oid = client.post("/api/v1/orders", headers=cust, json={"offer_id": big["id"], "car_id": car}).json()["id"]
     for step in ("confirm", "start", "deliver", "cash-received"):
         client.post(f"/api/v1/orders/{oid}/{step}", headers=part)
-    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == 500 + 275  # silver +10%
+    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == 5000 + 2750  # silver +10%
 
 
 def test_redeem_points_and_refund_on_cancel(client):
@@ -227,6 +232,7 @@ def test_addons_flow(client):
     r = client.post(f"/api/v1/orders/{oid}/addons/{a2}/reject", headers=cust).json()
     assert r["total"] == offer["price"] + 300
     assert client.post(f"/api/v1/orders/{oid}/addons/{a1}/reject", headers=cust).status_code == 409  # already decided
+    add_part_photos(client, part, oid)
     for step in ("start", "deliver", "cash-received"):
         client.post(f"/api/v1/orders/{oid}/{step}", headers=part)
-    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == int((offer["price"] + 300) // 10)
+    assert client.get("/api/v1/me/points", headers=cust).json()["balance"] == int(offer["price"] + 300)
