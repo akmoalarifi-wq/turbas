@@ -94,13 +94,14 @@ export const sar = (n: number) => `${Number(n).toLocaleString("ar-SA")} ريال
 export const FUELS: Record<string, string> = { petrol: "بنزين", diesel: "ديزل", hybrid: "هايبرد", electric: "كهرباء" };
 export const STATUS: Record<string, string> = {
   pending_confirm: "بانتظار التأكيد", confirmed: "مؤكد", in_progress: "قيد التنفيذ", delivered: "تم التسليم",
-  cancelled: "ملغي",
+  cancelled: "ملغي", refunded: "مسترجع",
 };
 
-export async function uploadImage(path: string, uri: string, mime = "image/jpeg") {
-  if (DEMO) return demoImage(path, uri);
+export async function uploadImage(path: string, uri: string, mime = "image/jpeg", fields: Record<string, string> = {}) {
+  if (DEMO) return demoImage(path, uri, fields);
   const form = new FormData();
   form.append("file", { uri, name: "photo.jpg", type: mime } as unknown as Blob);
+  for (const [k, v] of Object.entries(fields)) form.append(k, v);
   const res = await fetch(`${API_URL}/api/v1${path}`, {
     method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body: form,
   });

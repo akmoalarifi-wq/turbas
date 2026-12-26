@@ -2,7 +2,7 @@ import { router, useLocalSearchParams } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import * as ImagePicker from "expo-image-picker";
 import { Image, Linking, Platform, Pressable, ScrollView, Text, View } from "react-native";
-import { api, mediaUrl, sar, STATUS, uploadImage } from "../../lib/api";
+import { api, mediaUrl, sar, STATUS, uploadImage, localDate } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { Button, C, Card, Chip, ErrorText, Input, Loading, Screen, T } from "../../components/ui";
 import { confirmThen } from "../(tabs)/account";
@@ -13,6 +13,7 @@ type Order = { id: number; title: string; status: string; payment_status: string
   customer_name?: string; commission?: number; loyalty?: number; no_show?: boolean;
   cancel_request?: { status: string; reason: string; note: string } | null; cancel_reason?: string;
   photos: Record<string, string>; photos_required: boolean; has_invoice: boolean;
+  objection?: { status: string; reason: string; note: string } | null; objection_until?: string | null; can_object?: boolean; money_held?: boolean;
   tow?: boolean; tow_fee?: number; tow_address?: string; approval?: string; company?: boolean; points_payout_from_terbas?: number; delivery_address?: string;
   addons: Addon[]; note?: string };
 type Addon = { id: number; kind: "labor" | "parts"; title: string; price: number; reason: string; status: string };
@@ -35,6 +36,8 @@ export default function OrderScreen() {
   const isPartner = role === "partner";
   const [o, setO] = useState<Order | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [objecting, setObjecting] = useState(false);
+  const [why, setWhy] = useState("");
   const [r, setR] = useState({ dealing: 0, quality: 0, timeliness: 0 });
   const [reporting, setReporting] = useState(false);
   const [reason, setReason] = useState("");
@@ -85,6 +88,24 @@ export default function OrderScreen() {
         {!!o.note && <T>{isPartner ? "ملاحظة العميل" : "ملاحظتك"}: {o.note}</T>}
         {o.tow && <T>🚚 سطحة توصيل ورجعة{o.tow_address ? `: ${o.tow_address}` : ""} · {sar(o.tow_fee ?? 0)}</T>}
         {o.company && isPartner && <T muted>طلب شركة، الدفع عن طريق ترباس.</T>}
+        {isPartner && o.money_held && <T muted>المبلغ محجوز {o.objection?.status === "open" ? "لين ترباس تقرر بالاعتراض" : `لين ${localDate(o.objection_until!)}، مدة اعتراض العميل`}</T>}
+        {!!o.objection && (
+          <Card>
+            <T bold>{{ open: "فيه اعتراض، وترباس تراجعه", refunded: "ترباس رجّعت المبلغ للعميل", released: "ترباس قررت إن الشغل سليم" }[o.objection.status]}</T>
+            <T muted>{isPartner ? "سبب العميل" : "سببك"}: {o.objection.reason}</T>
+            {!!o.objection.note && <T muted>قرار ترباس: {o.objection.note}</T>}
+          </Card>
+        )}
+        {!isPartner && o.can_object && (objecting ? (
+          <Card>
+            <T>وش المشكلة بالشغل؟ فريق ترباس يراجع، وفلوس الورشة محجوزة لين القرار.</T>
+            <Input placeholder="اكتب المشكلة" value={why} onChangeText={setWhy} multiline maxLength={500} />
+            <Button title="أرسل الاعتراض" disabled={why.trim().length < 5}
+              onPress={() => act(async () => { await api(`/orders/${id}/objection`, { body: { reason: why.trim() } }); setObjecting(false); })} />
+          </Card>
+        ) : (
+          <Button kind="ghost" title={`عندي اعتراض على الشغل (لين ${localDate(o.objection_until!)})`} onPress={() => setObjecting(true)} />
+        ))}
         {o.approval === "pending" && (
           <View>
             <T bold>ينتظر موافقة مسؤول الشركة</T>

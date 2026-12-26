@@ -53,7 +53,12 @@ class Settings(BaseSettings):
     wallet_bonus_company: float = 0.02  # companies: under the minimum or other methods
     wallet_bonus_transfer: float = 0.03  # bank transfer or SADAD (cheapest to receive), at or above the minimum
     topup_bonus_min: float = 500  # SAR; smaller transfers get the usual rate (each one is matched by hand)
-    tow_fee: float = 150  # tow truck to the workshop and back, Riyadh, estimate
+    objection_days_workshop: int = 3  # the customer can object to a job this long after delivery
+    objection_days_shop: int = 7  # an unused part: the e-commerce law's 7 days
+    tow_fee: float = 120  # tow truck to the workshop and back, what the customer pays (up to tow_max_km)
+    tow_driver_share: float = 100  # of that, the tow driver's; the rest is Terbas's
+    tow_max_km: float = 25  # farther than this, the price is agreed separately
+    fraud_penalty: float = 10_000  # per proven case of fake "genuine" parts, on top of refunding the customer
     redemption_platform_share: float = 0.5  # the loyalty fund pays the workshop 50% of a redeemed service's labor
     loyalty_rate_workshop: float = 0.05  # workshops' share into the shared loyalty fund
     no_show_limit: int = 3  # no-shows within no_show_window_days suspend ordering

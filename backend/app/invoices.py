@@ -79,6 +79,8 @@ def invoice_out(inv: Invoice, o: Order) -> dict:
         "seller_name": inv.seller_name, "seller_vat": inv.seller_vat, "seller_cr": inv.seller_cr,
         "issued_at": inv.issued_at.isoformat(), "order_id": o.id, "car": o.car_summary,
         "payment_method": o.payment_method, "lines": json.loads(inv.lines_json),
+        # a refund after an objection: the invoice stays and is marked; a credit note still needs the accountant's check
+        "refunded": o.status == "refunded",
         "total_excl_vat": inv.total_excl_vat, "vat_rate": VAT_RATE if inv.kind == "simplified_tax" else 0,
         "vat_amount": inv.vat_amount, "total": inv.total, "qr": inv.qr_tlv,
         "platform": "صادرة عبر منصة ترباس نيابة عن البائع",

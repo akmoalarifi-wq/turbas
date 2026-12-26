@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_engine
 from app.models import Order, OtpChallenge, PointsEntry, Product, PushToken, User, WalletEntry, utcnow
-from tests.conftest import TEST_DB, add_part_photos, last_code, login
+from tests.conftest import back_genuine, TEST_DB, add_part_photos, last_code, login
 from tests.test_fleet import _setup_company, _topup, _wallet, _withdraws
 from tests.test_flow import _car
 
@@ -459,6 +459,8 @@ def test_commission_follows_the_product_not_the_shop(client):
     tires = login(client, "0500000010", role="partner")
     for kind, grade, rate in (("parts", "تجاري", 0.10), ("parts", "اصلي ", 0.06), ("tires", "تجاري", 0.06)):
         pid = client.post(f"{V}/partner/products", headers=tires, json={"kind": kind, "name": "منتج", "grade": grade, "price": 100, "stock": 3}).json()["id"]
+        if kind == "parts" and rate == 0.06:
+            back_genuine(client, tires, pid)
         o = client.post(f"{V}/orders", headers=cust, json={"product_id": pid, "car_id": car}).json()
         assert client.get(f"{V}/orders/{o['id']}", headers=tires).json()["commission_rate"] == rate
 
@@ -491,7 +493,7 @@ def test_tow_shows_on_the_invoice(client):
     for step in ("deliver", "cash-received"):
         client.post(f"{V}/orders/{o['id']}/{step}", headers=ws)
     inv = client.get(f"{V}/orders/{o['id']}/invoice", headers=cust).json()
-    assert inv["total"] == 250 and round(sum(x["amount"] for x in inv["lines"]), 2) == 250
+    assert inv["total"] == 220 and round(sum(x["amount"] for x in inv["lines"]), 2) == 220
 
 
 # ---------- no-shows, cancellations, photos ----------

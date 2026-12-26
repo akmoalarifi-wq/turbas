@@ -15,7 +15,8 @@ const S = {
   commission_workshop: 0.15, commission_parts_commercial: 0.1, commission_genuine: 0.06, loyalty_workshop: 0.05, loyalty_shop: 0.02,
   point_value: 0.05, redemption_share: 0.5,
   no_show_limit: 3, no_show_suspend_days: 14,
-  wallet_bonus: 0.01, wallet_bonus_company: 0.02, wallet_bonus_transfer: 0.03, topup_bonus_min: 500, tow_fee: 150,
+  wallet_bonus: 0.01, wallet_bonus_company: 0.02, wallet_bonus_transfer: 0.03, topup_bonus_min: 500, tow_fee: 120, tow_driver_share: 100, tow_max_km: 25, fraud_penalty: 10000,
+  objection_days_workshop: 3, objection_days_shop: 7,
   fee_to_workshop: 25, fee_to_customer: 35, silver: 3000, platinum: 10000, silver_bonus: 0.1, platinum_bonus: 0.2,
 };
 
@@ -130,7 +131,7 @@ function awardPoints(o: Any) {
   if (o.points_awarded || o.status !== "delivered" || o.payment_status !== "paid") return;
   if (!o.loyalty_rate || o.company_id) { o.points_awarded = true; return; } // company orders earn no personal points
   // points follow what the order paid into the loyalty fund: 1 per SAR at workshops, 1 per 2.5 SAR at shops
-  const base = Math.floor((o.total * o.loyalty_rate) / S.point_value + 1e-9);
+  const base = Math.floor((partnerBase(o) * o.loyalty_rate) / S.point_value + 1e-9);
   const pts = base + Math.floor(base * tierFor(annualSpend(o.user_id)).bonus + 1e-9);
   if (pts > 0) db.points.push({ id: newId("points"), user_id: o.user_id, points: pts, reason: `طلب #${o.id}`, order_id: o.id, created_at: now() });
   o.points_awarded = true;
@@ -196,6 +197,8 @@ const tokens: Record<string, Who> = {};
 const needCustomer = () => (who?.role === "customer" ? who.id : fail(401, "سجّل دخولك"));
 const needPartner = () => (who?.role === "partner" ? who.id : fail(401, "سجّل دخولك"));
 
+db.objections = []; db.genuine_invoices = []; db.settlements = [];
+const windowOpen = (o: Any) => o.status === "delivered" && !!o.objection_until && Date.parse(o.objection_until) > Date.now();
 function orderView(o: Any, role: string) {
   const d: Any = {
     id: o.id, title: o.title, status: o.status, payment_status: o.payment_status, payment_method: o.payment_method,
@@ -204,6 +207,10 @@ function orderView(o: Any, role: string) {
     car: o.car_summary, appointment_at: o.appointment_at, delivered_at: o.delivered_at, created_at: o.created_at,
     cancel_reason: o.cancel_reason, note: o.customer_note ?? "", no_show: !!o.no_show,
     tow: !!o.tow, tow_fee: o.tow_fee ?? 0, approval: o.approval ?? "none", company: !!o.company_id,
+    objection: (() => { const ob = db.objections.find((x: Any) => x.order_id === o.id); return ob ? { status: ob.status, reason: ob.reason, note: ob.note } : null; })(),
+    objection_until: o.objection_until ?? null,
+    can_object: role === "customer" && !db.objections.some((x: Any) => x.order_id === o.id) && o.payment_status === "paid" && windowOpen(o),
+    money_held: o.status === "delivered" && (db.objections.some((x: Any) => x.order_id === o.id && x.status === "open") || windowOpen(o)),
     photos: o.photos ?? {}, photos_required: needsPhotos(o), has_invoice: o.status === "delivered" && o.payment_status === "paid",
     addons: db.addons.filter((a: Any) => a.order_id === o.id).map(({ id, kind, title, price, reason, status }: Any) => ({ id, kind, title, price, reason, status })),
   };
@@ -220,9 +227,9 @@ function orderView(o: Any, role: string) {
     const u = byId("users", o.user_id);
     d.customer_name = u?.name ? u.name.split(" ")[0] : "عميل";
     d.commission_rate = o.commission_rate;
-    d.commission = Math.round(o.total * o.commission_rate * 100) / 100;
+    d.commission = Math.round(partnerBase(o) * o.commission_rate * 100) / 100;
     d.loyalty_rate = o.loyalty_rate ?? 0;
-    d.loyalty = Math.round(o.total * (o.loyalty_rate ?? 0) * 100) / 100;
+    d.loyalty = Math.round(partnerBase(o) * (o.loyalty_rate ?? 0) * 100) / 100;
     const cr = [...db.cancel_requests].reverse().find((r: Any) => r.order_id === o.id);
     d.cancel_request = cr ? { status: cr.status, reason: cr.reason, note: "" } : null;
     if (o.delivery_address && confirmed) d.delivery_address = o.delivery_address;
@@ -241,6 +248,8 @@ function loadOrder(id: number) {
     || (who?.role === "partner" && o.partner_id === who.id && !["pending", "rejected"].includes(o.approval)));
   return ok ? o : fail(404, "الطلب غير موجود");
 }
+// the tow goes to the driver and Terbas, so it isn't the workshop's sale
+const partnerBase = (o: Any) => Math.round((o.total - (o.tow_fee ?? 0)) * 100) / 100;
 const recompute = (o: Any) => { o.total = Math.round((o.labor_price + o.parts_price + o.delivery_fee + (o.tow_fee ?? 0) - o.points_discount) * 100) / 100; };
 
 // ---------- fleet and wallets ----------
@@ -382,6 +391,42 @@ function maintenance(cars: Any[]) {
   }
 })();
 
+// ---------- genuine parts ----------
+const isGenuineGrade = (g: string) => (g ?? "").trim().replace(/[أإآ]/g, "ا").replace(/ى/g, "ي") === "اصلي";
+function genuineLeft(x: Any) {
+  if (x.kind !== "parts" || !isGenuineGrade(x.grade) || !byId("partners", x.partner_id)?.genuine_terms_at) return 0;
+  const bought = db.genuine_invoices.filter((i: Any) => i.product_id === x.id && i.status === "approved").reduce((a: number, i: Any) => a + i.quantity, 0);
+  const sold = db.orders.filter((o: Any) => o.product_id === x.id && o.genuine && !["cancelled", "refunded"].includes(o.status))
+    .reduce((a: number, o: Any) => a + o.quantity, 0);
+  return Math.max(0, bought - sold);
+}
+const shownGrade = (x: Any) => (x.kind === "parts" && isGenuineGrade(x.grade) && genuineLeft(x) <= 0 ? "تجاري" : x.grade);
+// the sample parts shop already has its dealer invoices for its genuine parts
+(function sampleGenuine() {
+  const pr = db.partners.find((p: Any) => p.code === "PR-1001");
+  pr.genuine_terms_at = now();
+  for (const x of db.products.filter((y: Any) => y.partner_id === pr.id && y.kind === "parts" && isGenuineGrade(y.grade)))
+    db.genuine_invoices.push({ id: newId("genuine_invoices"), partner_id: pr.id, product_id: x.id, quantity: 20,
+      supplier_name: "عبداللطيف جميل (تجربة)", status: "approved", note: "" });
+})();
+// a job Saad got back yesterday, still inside the 3 days, so the objection button shows
+(function sampleDelivered() {
+  const u = db.users.find((x: Any) => x.phone === "+966500000099");
+  const car = db.cars.find((c: Any) => c.user_id === u.id);
+  const wr = db.partners.find((p: Any) => p.code === "WR-1001").id;
+  const off = db.offers.find((o: Any) => o.partner_id === wr && byId("services", o.service_def_id).name === "تغيير زيت المحرك")
+    ?? db.offers.find((o: Any) => o.partner_id === wr);
+  const at = new Date(Date.now() - 86400000);
+  db.orders.push({ id: newId("orders"), user_id: u.id, car_id: car.id, car_summary: carSummary(car), partner_id: wr, offer_id: off.id,
+    product_id: null, title: byId("services", off.service_def_id).name, quantity: 1, delivery_option: "pickup", delivery_address: "",
+    payment_method: "cash", payment_status: "paid", status: "delivered", labor_price: off.price, parts_price: 0, delivery_fee: 0,
+    points_discount: 0, total: off.price, commission_rate: S.commission_workshop, loyalty_rate: S.loyalty_workshop, approval: "none",
+    tow: false, tow_fee: 0, tow_address: "", duration_days: 1, confirmed_at: at.toISOString(), no_show: false, warranty_days: off.warranty_days,
+    appointment_at: null, delivered_at: at.toISOString(), created_at: at.toISOString(), cancel_reason: "", points_awarded: true,
+    customer_note: "", objection_until: new Date(at.getTime() + S.objection_days_workshop * 86400000).toISOString(),
+    photos: { old_before: "", old_after: "", new_before: "", new_after: "" } });
+})();
+
 // ---------- routes ----------
 type Ctx = { m: string; q: Any; b: Any; p: string[] };
 type Handler = (c: Ctx) => any;
@@ -408,7 +453,7 @@ on("POST", "/auth/otp/verify", ({ b }) => {
 on("POST", "/auth/logout", () => ({ ok: true }));
 
 on("GET", "/areas", () => db.areas.filter((a: Any) => a.active).map(({ id, name }: Any) => ({ id, name })));
-on("GET", "/home", () => ({ sections: db.sections, promotions: [] }));
+on("GET", "/home", () => ({ tow: { fee: S.tow_fee, max_km: S.tow_max_km }, sections: db.sections, promotions: [] }));
 on("GET", "/categories", ({ q }) => db.categories.filter((c: Any) => (q.parent_id ? c.parent_id === Number(q.parent_id) : c.parent_id === null))
   .sort((a: Any, b: Any) => a.sort - b.sort).map(({ id, slug, name, icon }: Any) => ({ id, slug, name, icon })));
 on("GET", "/services", ({ q }) => db.services.filter((s: Any) => (!q.category_id || s.category_id === Number(q.category_id)) && (!q.q || s.name.includes(q.q))));
@@ -462,7 +507,7 @@ on("GET", "/products", ({ q }) => {
       && (!q.brand || x.brand === q.brand) && (!q.q || x.name.includes(q.q) || x.part_number.includes(q.q))
       && ["tire_width", "tire_aspect", "tire_rim", "battery_ah", "viscosity"].every(eq);
   }).map((x: Any) => ({
-    id: x.id, kind: x.kind, name: x.name, brand: x.brand, grade: x.grade, part_number: x.part_number, price: x.price,
+    id: x.id, kind: x.kind, name: x.name, brand: x.brand, grade: shownGrade(x), part_number: x.part_number, price: x.price,
     warranty_days: x.warranty_days, tire_size: x.tire_width ? `${x.tire_width}/${x.tire_aspect}R${x.tire_rim}` : null,
     battery_ah: x.battery_ah, viscosity: x.viscosity, volume_l: x.volume_l, in_stock: x.stock > 0,
     provider: publicPartner(byId("partners", x.partner_id)), image_url: x.image_url,
@@ -715,8 +760,10 @@ on("POST", "/orders", ({ b }) => {
   if (partner.kind === "workshop") { o.commission_rate = S.commission_workshop; o.loyalty_rate = S.loyalty_workshop; }
   else {
     const sold = byId("products", o.product_id);
-    const genuine = sold.kind !== "parts" || (sold.grade ?? "").trim() === "أصلي"; // by what is sold, not who sells it
-    o.commission_rate = genuine ? S.commission_genuine : S.commission_parts_commercial;
+    // by what is sold, not who sells it; a part is genuine only while an approved dealer invoice covers it
+    o.genuine = sold.kind === "parts" && genuineLeft(sold) >= o.quantity;
+    const low = sold.kind !== "parts" || o.genuine;
+    o.commission_rate = low ? S.commission_genuine : S.commission_parts_commercial;
     o.loyalty_rate = S.loyalty_shop;
   }
   o.no_show = false; o.confirmed_at = null;
@@ -764,6 +811,16 @@ on("POST", "/orders/:id/approval/:d", ({ p }) => {
   else { Object.assign(o, { approval: "rejected", status: "cancelled", cancel_reason: "رفضه مسؤول الشركة" }); walletRefund(o); }
   return orderView(o, "customer");
 });
+on("POST", "/orders/:id/objection", ({ p, b }) => {
+  needCustomer();
+  const o = loadOrder(Number(p[0]));
+  if (db.objections.some((x: Any) => x.order_id === o.id)) fail(409, "اعترضت على هالطلب من قبل");
+  if (o.payment_status !== "paid" || !windowOpen(o)) fail(409, "مدة الاعتراض خلصت. لو فيه مشكلة بالشغل، الضمان يغطيك، كلم الدعم الفني");
+  const reason = maskContacts(String(b.reason ?? "").trim()).slice(0, 500);
+  if (reason.length < 5) fail(422, "اكتب المشكلة");
+  db.objections.push({ id: newId("objections"), order_id: o.id, partner_id: o.partner_id, reason, status: "open", note: "" });
+  return orderView(o, "customer");
+});
 on("GET", "/orders/:id", ({ p }) => orderView(loadOrder(Number(p[0])), who!.role));
 const steps: Record<string, [string[], string]> = {
   confirm: [["pending_confirm"], "confirmed"], start: [["confirmed"], "in_progress"], deliver: [["confirmed", "in_progress"], "delivered"],
@@ -777,7 +834,8 @@ for (const action of Object.keys(steps))
     if (to === "delivered" && needsPhotos(o) && PHOTO_KINDS.some((k) => !(o.photos ?? {})[k])) fail(409, "صوّر القطعة القديمة والجديدة (4 صور) قبل التسليم");
     o.status = to;
     if (action === "confirm") { o.confirmed_at = now(); if (b?.appointment_at) o.appointment_at = b.appointment_at; }
-    if (to === "delivered") { o.delivered_at = now(); if (["wallet", "company"].includes(o.payment_method)) o.payment_status = "paid"; awardPoints(o); }
+    if (to === "delivered") { o.delivered_at = now();
+      o.objection_until = new Date(Date.now() + (o.product_id ? S.objection_days_shop : S.objection_days_workshop) * 86400000).toISOString(); if (["wallet", "company"].includes(o.payment_method)) o.payment_status = "paid"; awardPoints(o); }
     return orderView(o, "partner");
   });
 on("POST", "/orders/:id/cash-received", ({ p }) => {
@@ -942,15 +1000,58 @@ on("GET", "/partner/stats", () => {
   const pid = needPartner();
   const orders = db.orders.filter((o: Any) => o.partner_id === pid);
   const done = orders.filter((o: Any) => o.status === "delivered" && o.payment_status === "paid");
-  const sales = done.reduce((s: number, o: Any) => s + o.total, 0);
-  const commission = done.reduce((s: number, o: Any) => s + o.total * o.commission_rate, 0);
-  const loyalty = done.reduce((s: number, o: Any) => s + o.total * (o.loyalty_rate ?? 0), 0);
+  const sales = done.reduce((s: number, o: Any) => s + partnerBase(o), 0);
+  const commission = done.reduce((s: number, o: Any) => s + partnerBase(o) * o.commission_rate, 0);
+  const loyalty = done.reduce((s: number, o: Any) => s + partnerBase(o) * (o.loyalty_rate ?? 0), 0);
   const payouts = db.redemptions.filter((r: Any) => orders.some((o: Any) => o.id === r.order_id && o.status === "delivered")).reduce((s: number, r: Any) => s + r.platform_payout, 0);
   const count = (st: string) => orders.filter((o: Any) => o.status === st).length;
   const r2 = (n: number) => Math.round(n * 100) / 100;
   return { new: count("pending_confirm"), confirmed: count("confirmed"), in_progress: count("in_progress"), delivered: count("delivered"),
     cancelled: count("cancelled"), sales: r2(sales), commission: r2(commission), loyalty: r2(loyalty), points_payouts_from_terbas: r2(payouts),
     net: r2(sales - commission - loyalty + payouts) };
+});
+function statement(pid: number) {
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  let toP = 0, fromP = 0, held = 0;
+  const lines = db.orders.filter((o: Any) => o.partner_id === pid && ["delivered", "refunded"].includes(o.status)
+      && !(o.status === "delivered" && o.payment_status !== "paid"))
+    .sort((a: Any, b: Any) => String(b.delivered_at).localeCompare(String(a.delivered_at))).map((o: Any) => {
+      const base = partnerBase(o), commission = r2(base * o.commission_rate), loyalty = r2(base * (o.loyalty_rate ?? 0));
+      const payout = db.redemptions.find((x: Any) => x.order_id === o.id)?.platform_payout ?? 0;
+      const cash = o.payment_method === "cash";
+      const objOpen = db.objections.some((x: Any) => x.order_id === o.id && x.status === "open");
+      const [to, from] = o.status === "refunded" ? [0, cash ? o.total : 0] : cash ? [payout, r2(commission + loyalty + (o.tow_fee ?? 0))] : [r2(base - commission - loyalty + payout), 0];
+      const isHeld = o.status === "delivered" && (objOpen || windowOpen(o));
+      if (isHeld) held = r2(held + to - from); else { toP = r2(toP + to); fromP = r2(fromP + from); }
+      return { order_id: o.id, title: o.title, total: o.total, tow_fee: o.tow_fee ?? 0, status: o.status, paid_to: cash ? "partner" : "terbas",
+        commission, loyalty, points_payout: payout, net: r2(to - from), held: isHeld, objection_open: objOpen,
+        release_at: isHeld ? o.objection_until : null, delivered_at: o.delivered_at };
+    });
+  const st = db.settlements.filter((x: Any) => x.partner_id === pid);
+  const paid = r2(st.filter((x: Any) => x.amount > 0).reduce((a: number, x: Any) => a + x.amount, 0));
+  const got = r2(-st.filter((x: Any) => x.amount < 0).reduce((a: number, x: Any) => a + x.amount, 0));
+  return { due_to_partner: toP, due_from_partner: fromP, held, paid_to_partner: paid, received_from_partner: got, penalties: 0, penalty_cases: [],
+    balance: r2(toP - fromP - paid + got), lines, settlements: st.map((x: Any) => ({ amount: x.amount, note: x.note, at: x.at })) };
+}
+on("GET", "/partner/payouts", () => statement(needPartner()));
+const TERMS = [
+  "ما أبيع قطعة على إنها أصلية إلا إذا عندي فاتورة شرائها من الوكيل أو موزع معتمد، وأرفعها لترباس.",
+  "اللي يزيد عن كمية الفاتورة ينعرض تجاري بعمولة التجاري.",
+  "ترباس تقدر تشتري من محلي كعميل عادي وتفحص القطعة عند الوكيل.",
+  "لو ثبت إني بعت قطعة تجارية أو مقلدة على إنها أصلية: أرجّع للعميل فلوسه كاملة، وتوقف ترباس حسابي، وأدفع غرامة 10,000 ريال عن كل حالة، تنخصم من مستحقاتي عند ترباس والباقي دين علي.",
+];
+on("GET", "/partner/genuine", () => {
+  const pt = me();
+  return { terms: TERMS, accepted_at: pt.genuine_terms_at ?? null,
+    products: db.products.filter((x: Any) => x.partner_id === pt.id && x.kind === "parts").map((x: Any) => ({ id: x.id, name: x.name,
+      part_number: x.part_number, listed_genuine: isGenuineGrade(x.grade), genuine_left: genuineLeft(x) })),
+    invoices: db.genuine_invoices.filter((i: Any) => i.partner_id === pt.id).reverse() };
+});
+on("POST", "/partner/genuine/terms", () => {
+  const pt = me();
+  if (pt.kind === "workshop") fail(403, "هذي للمحلات");
+  pt.genuine_terms_at = pt.genuine_terms_at ?? now();
+  return { accepted_at: pt.genuine_terms_at };
 });
 on("GET", "/partner/offers", () => {
   const pid = needPartner();
@@ -1034,8 +1135,20 @@ on("POST", "/partner/products/:id/duplicate", ({ p }) => {
   db.products.push(y);
   return { id: y.id };
 });
-export function demoImage(path: string, uri: string) {
+export function demoImage(path: string, uri: string, fields: Record<string, string> = {}) {
   const parts = path.split("/").filter(Boolean);
+  if (parts[0] === "partner" && parts[1] === "genuine") { // /partner/genuine/invoices
+    const pt = me();
+    if (!pt.genuine_terms_at) fail(409, "وافق على شروط القطع الأصلية أول");
+    const x = ownProduct(Number(fields.product_id));
+    if (x.kind !== "parts") fail(422, "فاتورة الوكيل للقطع");
+    const quantity = Number(fields.quantity);
+    if (!(quantity >= 1)) fail(422, "اكتب الكمية");
+    // in the demo the invoice is approved at once so you can see the part turn genuine; in the real app the admin checks it first
+    db.genuine_invoices.push({ id: newId("genuine_invoices"), partner_id: pt.id, product_id: x.id, quantity,
+      supplier_name: String(fields.supplier_name ?? "").slice(0, 120), status: "approved", note: "اعتمادها تلقائي بالتجربة" });
+    return { image_url: uri };
+  }
   if (parts[0] === "orders") { // /orders/{id}/photos/{kind}
     needPartner();
     const o = loadOrder(Number(parts[1]));

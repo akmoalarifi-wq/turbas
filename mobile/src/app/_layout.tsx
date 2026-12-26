@@ -39,6 +39,8 @@ export default function RootLayout() {
         <Stack.Screen name="cars" options={{ title: "سياراتي" }} />
         <Stack.Screen name="invoice/[id]" options={{ title: "الفاتورة" }} />
         <Stack.Screen name="wallet" options={{ title: "المحفظة" }} />
+        <Stack.Screen name="payouts" options={{ title: "مستحقاتي" }} />
+        <Stack.Screen name="genuine" options={{ title: "القطع الأصلية" }} />
         <Stack.Screen name="maintenance" options={{ title: "صياناتي" }} />
         <Stack.Screen name="+not-found" options={{ headerShown: false }} />
       </Stack>

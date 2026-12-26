@@ -1,15 +1,17 @@
 """Partner dashboard: own prices, own products, own numbers. A partner can only touch its own rows."""
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..models import Category, Offer, Order, Partner, Product, Redemption, ServiceDef, VehicleBrand, VehicleModel
+from ..models import (
+    Category, GenuineInvoice, Offer, Order, Partner, Product, Redemption, ServiceDef, VehicleBrand, VehicleModel, utcnow,
+)
 from ..security import Principal, normalize_phone, require_partner
-from ..services import mask_contacts, partner_ratings
+from ..services import genuine_left, is_genuine, mask_contacts, partner_base, partner_ratings, partner_statement, rates
 from ..storage import MAX_BYTES, get_storage, sniff
 
 router = APIRouter(prefix="/partner", tags=["partner"])
@@ -181,18 +183,26 @@ def remove_product(product_id: int, p: Principal = Depends(require_partner), db:
 def stats(p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
     orders = db.scalars(select(Order).where(Order.partner_id == p.id)).all()
     done = [o for o in orders if o.status == "delivered" and o.payment_status == "paid"]
-    sales = sum(o.total for o in done)
-    commission = sum(o.total * o.commission_rate for o in done)
-    loyalty = sum(o.total * o.loyalty_rate for o in done)
+    sales = sum(partner_base(o) for o in done)  # the tow isn't the workshop's sale
+    commission = sum(partner_base(o) * o.commission_rate for o in done)
+    loyalty = sum(partner_base(o) * o.loyalty_rate for o in done)
     payouts = sum(r.platform_payout for r in db.scalars(
         select(Redemption).join(Order, Order.id == Redemption.order_id).where(
             Order.partner_id == p.id, Order.status == "delivered")))
+    st = partner_statement(db, p.id)
     count = lambda st: sum(1 for o in orders if o.status == st)  # noqa: E731
     return {"new": count("pending_confirm"), "confirmed": count("confirmed"), "in_progress": count("in_progress"),
             "delivered": count("delivered"), "cancelled": count("cancelled"),
             "sales": round(sales, 2), "commission": round(commission, 2), "loyalty": round(loyalty, 2),
             "points_payouts_from_terbas": round(payouts, 2),
-            "net": round(sales - commission - loyalty + payouts, 2)}
+            "net": round(sales - commission - loyalty + payouts, 2),
+            "held": st["held"], "balance": st["balance"], "refunded": count("refunded")}
+
+
+@router.get("/payouts")
+def my_payouts(p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """مستحقاتي: what Terbas owes this partner, what it owes Terbas, and what's held while customers can still object."""
+    return partner_statement(db, p.id)
 
 
 @router.post("/products/{product_id}/image")
@@ -209,6 +219,72 @@ async def upload_image(product_id: int, file: UploadFile, p: Principal = Depends
     x.image_key = st.put(data, ext)
     db.commit()
     return {"image_url": st.url(x.image_key)}
+
+
+# ---------- genuine parts: terms, dealer invoices, what's left to sell as genuine ----------
+GENUINE_TERMS = [
+    "ما أبيع قطعة على إنها أصلية إلا إذا عندي فاتورة شرائها من الوكيل أو موزع معتمد، وأرفعها لترباس.",
+    "اللي يزيد عن كمية الفاتورة ينعرض تجاري بعمولة التجاري.",
+    "ترباس تقدر تشتري من محلي كعميل عادي وتفحص القطعة عند الوكيل.",
+    "لو ثبت إني بعت قطعة تجارية أو مقلدة على إنها أصلية: أرجّع للعميل فلوسه كاملة، وتوقف ترباس حسابي، "
+    "وأدفع غرامة {penalty} ريال عن كل حالة، تنخصم من مستحقاتي عند ترباس والباقي دين علي.",
+]
+
+
+def _terms(db: Session) -> list[str]:
+    pen = f"{rates(db)['fraud_penalty']:,.0f}"
+    return [t.replace("{penalty}", pen) for t in GENUINE_TERMS]
+
+
+@router.get("/genuine")
+def genuine(p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    pt = db.get(Partner, p.id)
+    parts = db.scalars(select(Product).where(Product.partner_id == p.id, Product.kind == "parts")).all()
+    invs = db.scalars(select(GenuineInvoice).where(GenuineInvoice.partner_id == p.id).order_by(GenuineInvoice.id.desc())).all()
+    st = get_storage()
+    return {"terms": _terms(db), "accepted_at": pt.genuine_terms_at and pt.genuine_terms_at.isoformat(),
+            "products": [{"id": x.id, "name": x.name, "part_number": x.part_number, "listed_genuine": is_genuine(x.grade),
+                          "genuine_left": genuine_left(db, x)} for x in parts],
+            "invoices": [{"id": i.id, "product_id": i.product_id, "supplier_name": i.supplier_name, "quantity": i.quantity,
+                          "status": i.status, "note": i.note, "image_url": st.url(i.image_key),
+                          "at": i.created_at.isoformat()} for i in invs[:100]]}
+
+
+@router.post("/genuine/terms")
+def accept_genuine_terms(p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """The shop agrees, in the app, before anything it lists sells as genuine."""
+    pt = db.get(Partner, p.id)
+    if pt.kind == "workshop":
+        raise HTTPException(403, "هذي للمحلات")
+    if not pt.genuine_terms_at:
+        pt.genuine_terms_at = utcnow()
+        db.commit()
+    return {"accepted_at": pt.genuine_terms_at.isoformat()}
+
+
+@router.post("/genuine/invoices", status_code=201)
+async def upload_genuine_invoice(file: UploadFile, product_id: int = Form(...), quantity: int = Form(..., ge=1, le=10_000),
+                                 supplier_name: str = Form(..., min_length=2, max_length=120),
+                                 supplier_vat: str = Form("", pattern=r"^(3\d{13}3)?$"),
+                                 p: Principal = Depends(require_partner), db: Session = Depends(get_db)):
+    """A photo of the dealer's invoice. The admin checks its QR (seller name and VAT number) against the dealer."""
+    pt = db.get(Partner, p.id)
+    if not pt.genuine_terms_at:
+        raise HTTPException(409, "وافق على شروط القطع الأصلية أول")
+    x = _own_product(db, p, product_id)
+    if x.kind != "parts":
+        raise HTTPException(422, "فاتورة الوكيل للقطع")
+    data = await file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "الصورة أكبر من 2 ميجا")
+    ext = sniff(data)
+    if not ext:
+        raise HTTPException(415, "الصورة لازم تكون JPG أو PNG أو WEBP")
+    inv = GenuineInvoice(partner_id=p.id, product_id=x.id, quantity=quantity, supplier_name=mask_contacts(supplier_name.strip(), 120),
+                         supplier_vat=supplier_vat, image_key=get_storage().put(data, ext))
+    db.add(inv)
+    db.commit()
+    return {"id": inv.id, "status": inv.status}
 
 
 # ---------- fast data entry ----------

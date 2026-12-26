@@ -18,6 +18,8 @@ export default function PartnerAccount() {
         <T muted>العملاء يشوفون الكود والتقييم بس، ما يشوفون اسمك ولا رقمك.</T>
       </Card>
       <View style={{ borderRadius: 12, overflow: "hidden", borderWidth: 1, borderColor: C.border, marginTop: 8 }}>
+        <Row icon="💰" label="مستحقاتي" onPress={() => router.push("/payouts")} />
+        {partner.kind !== "workshop" && <Row icon="✅" label="القطع الأصلية وفواتير الوكيل" onPress={() => router.push("/genuine")} />}
         <Row icon="🛟" label="الدعم الفني" onPress={() => router.push("/support")} />
         <Row icon="🔒" label="سياسة الخصوصية" onPress={openPrivacy} />
         <Row icon="↩️" label="تسجيل خروج" onPress={async () => { await signOut(); router.replace("/login"); }} />

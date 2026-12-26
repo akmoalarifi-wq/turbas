@@ -9,7 +9,7 @@ const DELIVERY = [["pickup", "استلام من المحل", 0], ["to_workshop",
 // card payments go through one payment provider once it's contracted; until then they show as coming soon
 const PAY = [["cash", "كاش", true], ["wallet", "المحفظة", true], ["mada", "مدى", false], ["apple_pay", "Apple Pay", false],
   ["stc_pay", "STC Pay", false], ["tamara", "تمارا", false], ["tabby", "تابي", false]] as const;
-const TOW_FEE = 150;
+
 
 type Reward = { reward_id: number; service_def_id: number; service_name: string; points_cost: number; points_per_sar: number; balance: number };
 
@@ -28,6 +28,9 @@ export default function NewOrder() {
   const [address, setAddress] = useState("");
   const [note, setNote] = useState("");
   const [tow, setTow] = useState(false);
+  const [towInfo, setTowInfo] = useState({ fee: 120, max_km: 25 });
+  useEffect(() => { api<{ tow?: { fee: number; max_km: number } }>("/home").then((h) => h.tow && setTowInfo(h.tow)).catch(() => {}); }, []);
+  const TOW_FEE = towInfo.fee;
   const [towAddress, setTowAddress] = useState("");
   const { me } = useAuth();
   const company = me?.company;
@@ -127,7 +130,7 @@ export default function NewOrder() {
           <Card>
             <Chip label={tow ? "✓ سطحة توصّل السيارة وترجعها" : "🚚 أبي سطحة توصّل السيارة وترجعها"} on={tow} onPress={() => setTow(!tow)} />
             {tow && <>
-              <T muted>السطحة تقريباً {sar(TOW_FEE)} للذهاب والرجعة داخل الرياض.</T>
+              <T muted>السطحة {sar(TOW_FEE)} ذهاب ورجعة لين {towInfo.max_km} كم. أبعد من كذا يتفق معك فريق ترباس على السعر قبل ما تتحرك.</T>
               <Input placeholder="وين السيارة؟ (الحي والشارع)" value={towAddress} onChangeText={setTowAddress} maxLength={300} multiline />
             </>}
           </Card>

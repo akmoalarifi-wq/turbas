@@ -56,3 +56,16 @@ top-ups are confirmed by hand in the admin panel after the money arrives.
 - A no-show can be recorded 24 hours after accepting (`TERBAS_NO_SHOW_WAIT_HOURS`) and never on an order with delivery or towing.
 - In production set `TERBAS_CLIENT_IP_HEADER` or `TERBAS_TRUSTED_PROXIES`, or the server won't start: the per-address sign-in
   limit depends on it.
+
+
+## Before launch: contracts and money rules to check
+
+- **Genuine parts terms and the 10,000 SAR penalty:** a lawyer should word the contract shops sign. A court can reduce a
+  penalty it finds excessive, so the wording and amount need legal review. The app shows the terms and records when a shop
+  accepts them; that click is not a substitute for a signed contract.
+- **Objection window:** 3 days for workshop jobs, 7 days for unused parts (Saudi E-Commerce Law, Article 13, with its
+  exceptions). Check the exceptions with a lawyer before launch.
+- **Refund after an objection:** the invoice stays and is marked as refunded. Whether a credit note is needed, and on
+  whose VAT number, is for the accountant.
+- **Tow fee:** 120 SAR to the customer (up to 25 km), 100 to the driver, 20 to Terbas. It is not the workshop's sale and
+  carries no workshop commission. How Terbas invoices its share is for the accountant.

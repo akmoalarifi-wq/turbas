@@ -99,9 +99,14 @@ RATE_KEYS = {
     "wallet_bonus_company": "هدية شحن الشركات (أقل من الحد أو طرق ثانية)",
     "wallet_bonus_transfer": "هدية الشحن بالتحويل البنكي أو سداد من الحد وفوق",
     "topup_bonus_min": "الحد: أقل مبلغ لهدية التحويل وسداد",
+    "tow_fee": "سعر السطحة على العميل (ذهاب ورجعة)",
+    "tow_driver_share": "منها لسواق السطحة",
+    "tow_max_km": "السعر يغطي لين هالمسافة",
+    "fraud_penalty": "غرامة غش القطع الأصلية لكل حالة",
 }
 RATE_MAX = {"wallet_bonus": 3, "wallet_bonus_company": 3, "wallet_bonus_transfer": 3}
-SAR_KEYS = {"topup_bonus_min"}  # stored in riyals, not as a rate
+SAR_KEYS = {"topup_bonus_min", "tow_fee", "tow_driver_share", "tow_max_km", "fraud_penalty"}  # stored as is, not as a rate
+UNITS = {"tow_max_km": "km"}  # the rest of SAR_KEYS are riyals
 
 
 def rates(db: Session) -> dict[str, float]:
@@ -111,7 +116,8 @@ def rates(db: Session) -> dict[str, float]:
            "commission_parts_commercial": s.commission_parts_commercial, "commission_genuine": s.commission_genuine,
            "loyalty_shop": s.loyalty_shop, "wallet_bonus": s.wallet_bonus, "wallet_bonus_company": s.wallet_bonus_company,
            "wallet_bonus_transfer": s.wallet_bonus_transfer,
-           "topup_bonus_min": s.topup_bonus_min}
+           "topup_bonus_min": s.topup_bonus_min, "tow_fee": s.tow_fee, "tow_driver_share": s.tow_driver_share,
+           "tow_max_km": s.tow_max_km, "fraud_penalty": s.fraud_penalty}
     for r in db.scalars(select(RateSetting)):
         if r.key in out:
             out[r.key] = r.value
@@ -124,15 +130,40 @@ def is_genuine(grade: str | None) -> bool:
     return g == "اصلي"
 
 
-def order_rates(db: Session, partner_kind: str, product=None) -> tuple[float, float]:
-    """(Terbas commission, loyalty fund share) for a new order.
+def genuine_left(db: Session, product) -> int:
+    """How many of this part the shop can still sell as genuine: what approved dealer invoices cover, less what it
+    already sold as genuine. No terms accepted, no approved invoice: nothing."""
+    from .models import GenuineInvoice, Partner
+    if product is None or product.kind != "parts" or not is_genuine(product.grade):
+        return 0
+    pt = db.get(Partner, product.partner_id)
+    if not pt or not pt.genuine_terms_at:
+        return 0
+    bought = db.scalar(select(func.coalesce(func.sum(GenuineInvoice.quantity), 0)).where(
+        GenuineInvoice.product_id == product.id, GenuineInvoice.status == "approved")) or 0
+    sold = db.scalar(select(func.coalesce(func.sum(Order.quantity), 0)).where(
+        Order.product_id == product.id, Order.genuine.is_(True), Order.status.not_in(("cancelled", "refunded")))) or 0
+    return max(0, int(bought) - int(sold))
+
+
+def shown_grade(db: Session, product) -> str:
+    """A part listed as genuine shows as commercial until a dealer invoice backs it, and once that quantity is sold."""
+    if product.kind == "parts" and is_genuine(product.grade) and genuine_left(db, product) <= 0:
+        return "تجاري"
+    return product.grade
+
+
+def order_rates(db: Session, partner_kind: str, product=None, quantity: int = 1) -> tuple[float, float, bool]:
+    """(Terbas commission, loyalty fund share, sold as genuine) for a new order.
     Workshops: 15% + 5%. Commercial parts: 10% + 2%. Genuine parts, tires, batteries, oils: 6% + 2%.
-    Goes by what is sold, not by who sells it: a tire shop listing commercial parts pays the commercial rate."""
+    Goes by what is sold, not by who sells it: a tire shop listing commercial parts pays the commercial rate.
+    A part counts as genuine only while an approved dealer invoice covers the quantity."""
     r = rates(db)
     if partner_kind == "workshop":
-        return r["commission_workshop"], r["loyalty_workshop"]
-    genuine = product is not None and (product.kind != "parts" or is_genuine(product.grade))
-    return (r["commission_genuine"] if genuine else r["commission_parts_commercial"]), r["loyalty_shop"]
+        return r["commission_workshop"], r["loyalty_workshop"], False
+    genuine_part = product is not None and product.kind == "parts" and genuine_left(db, product) >= quantity
+    low_rate = product is not None and (product.kind != "parts" or genuine_part)
+    return (r["commission_genuine"] if low_rate else r["commission_parts_commercial"]), r["loyalty_shop"], genuine_part
 
 
 def point_value() -> float:
@@ -156,7 +187,7 @@ def award_points_if_due(db: Session, order: Order) -> int:
     order.points_awarded = True
     if order.loyalty_rate <= 0 or order.company_id:  # fleets get the top-up bonus instead; staff don't collect points
         return 0
-    base = math.floor(order.total * order.loyalty_rate / point_value() + 1e-9)
+    base = math.floor(partner_base(order) * order.loyalty_rate / point_value() + 1e-9)
     if base <= 0:
         return 0
     db.add(PointsEntry(user_id=order.user_id, points=base, kind="earn", reason="طلب مكتمل", order_id=order.id))
@@ -297,8 +328,10 @@ def loyalty_fund(db: Session) -> dict:
     from .models import Redemption
     from .models import PointsEntry
     paid = select(Order).where(Order.status == "delivered", Order.payment_status == "paid").subquery()
-    from_partners = float(db.scalar(select(func.coalesce(func.sum(paid.c.total * paid.c.loyalty_rate), 0))) or 0)
-    bonus_pts = int(db.scalar(select(func.coalesce(func.sum(PointsEntry.points), 0)).where(PointsEntry.kind == "bonus")) or 0)
+    from_partners = float(db.scalar(select(func.coalesce(func.sum((paid.c.total - paid.c.tow_fee) * paid.c.loyalty_rate), 0))) or 0)
+    bonus_pts = int(db.scalar(select(func.coalesce(func.sum(PointsEntry.points), 0)).outerjoin(
+        Order, Order.id == PointsEntry.order_id).where(PointsEntry.kind == "bonus",
+                                                       (Order.status.is_(None)) | (Order.status != "refunded"))) or 0)
     from_terbas = bonus_pts * point_value()  # tier bonus points, paid in by Terbas
     inflow = from_partners + from_terbas
     payouts = float(db.scalar(select(func.coalesce(func.sum(Redemption.platform_payout), 0)).join(
@@ -435,7 +468,7 @@ def gift_owed(db: Session, owner_type: str, owner_id: int) -> tuple[float, float
     if topped <= 0 or granted <= 0:
         return 0.0, round(taken, 2)
     order_ids = {e.order_id for e in rows if e.order_id}
-    live = set(db.scalars(select(Order.id).where(Order.id.in_(order_ids), Order.status != "cancelled"))) if order_ids else set()
+    live = set(db.scalars(select(Order.id).where(Order.id.in_(order_ids), Order.status.not_in(("cancelled", "refunded"))))) if order_ids else set()
     cash_used = -sum(e.amount for e in rows if e.bucket == "cash" and e.kind in ("spend", "refund") and e.order_id in live)
     gift_used = -sum(e.amount for e in rows if e.bucket == "gift" and e.kind in ("spend", "refund") and e.order_id in live)
     earned = granted * min(1.0, max(cash_used, 0) / topped)
@@ -532,7 +565,7 @@ def undo_order(db: Session, o: Order) -> None:
 
 def company_spend(db: Session, company_id: int, since) -> float:
     return round(float(db.scalar(select(func.coalesce(func.sum(Order.total), 0)).where(
-        Order.company_id == company_id, Order.status != "cancelled", Order.approval != "rejected",
+        Order.company_id == company_id, Order.status.not_in(("cancelled", "refunded")), Order.approval != "rejected",
         Order.created_at >= since)) or 0), 2)
 
 
@@ -542,3 +575,98 @@ def topup_bonus_rate(db: Session, owner_type: str, method: str, amount: float) -
     if method in ("transfer", "sadad") and amount >= r["topup_bonus_min"]:
         return r["wallet_bonus_transfer"]
     return r["wallet_bonus_company"] if owner_type == "company" else r["wallet_bonus"]
+
+
+# ---------- objections after delivery, and what each partner is owed ----------
+def partner_base(o: Order) -> float:
+    """What the partner sold: the order without the tow, which goes to the tow driver and Terbas, not the workshop."""
+    return round(o.total - (o.tow_fee or 0), 2)
+
+
+def objection_window_open(o: Order) -> bool:
+    return o.status == "delivered" and bool(o.objection_until) and utcnow() < o.objection_until
+
+
+def refund_order(db: Session, o: Order) -> None:
+    """Terbas upheld the customer's objection: the whole order is undone. The partner gets nothing for it, Terbas keeps
+    no commission, nothing goes to the loyalty fund. Money goes back the way it came: wallet cash to cash and gift to gift;
+    cash the customer handed the partner comes back to the customer's wallet as cash (they can withdraw it) and the
+    partner owes it to Terbas; card payments go back through the payment company. Points earned are taken back,
+    points spent come back, and an unused part goes back on the shop's shelf."""
+    from .models import WalletEntry
+    was_paid = o.payment_status == "paid"
+    o.status = "refunded"
+    if o.payment_method in ("wallet", "company"):
+        wallet_refund(db, o)
+        o.payment_status = "refunded"
+    elif o.payment_method == "cash" and was_paid and o.total > 0:
+        db.add(WalletEntry(owner_type="user", owner_id=o.user_id, amount=round(o.total, 2), kind="refund", bucket="cash",
+                           order_id=o.id, note="استرجاع بعد الاعتراض"))
+        o.payment_status = "refunded"
+    elif was_paid:
+        o.payment_status = "refund_pending"
+    take_points_back(db, o)
+    from .models import Product, Redemption
+    red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
+    if red:
+        db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب مسترجع", order_id=o.id))
+    if o.product_id:
+        pr = db.get(Product, o.product_id, populate_existing=True, with_for_update=LOCK)
+        if pr:
+            pr.stock += o.quantity
+
+
+def partner_statement(db: Session, partner_id: int) -> dict:
+    """Who owes whom, order by order. Cash jobs: the partner has the money and owes Terbas its commission and the loyalty
+    share. Wallet, company and card jobs: Terbas has the money and owes the partner the rest. Points jobs: Terbas pays
+    the partner its share of the labor from the loyalty fund. Money is held while the customer can still object."""
+    from .models import Objection, PartnerPenalty, PartnerSettlement, Redemption
+    now = utcnow()
+    penalties = db.scalars(select(PartnerPenalty).where(PartnerPenalty.partner_id == partner_id)
+                           .order_by(PartnerPenalty.id.desc())).all()
+    open_obj = set(db.scalars(select(Objection.order_id).where(Objection.partner_id == partner_id, Objection.status == "open")))
+    lines, due_to_partner, due_from_partner, held = [], 0.0, 0.0, 0.0
+    for o in db.scalars(select(Order).where(Order.partner_id == partner_id, Order.status.in_(("delivered", "refunded")))
+                        .order_by(Order.delivered_at.desc())):
+        if o.status == "delivered" and o.payment_status != "paid":
+            continue  # cash not taken yet
+        red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
+        base = partner_base(o)
+        commission = round(base * o.commission_rate, 2)
+        loyalty = round(base * o.loyalty_rate, 2)
+        payout = red.platform_payout if red else 0.0
+        partner_holds_cash = o.payment_method == "cash"
+        if o.status == "refunded":
+            to_p, from_p = 0.0, (round(o.total, 2) if partner_holds_cash and o.payment_status == "refunded" else 0.0)
+        elif partner_holds_cash:  # they also hold the tow money, which is Terbas's and the driver's
+            to_p, from_p = payout, round(commission + loyalty + o.tow_fee, 2)
+        else:
+            to_p, from_p = round(base - commission - loyalty + payout, 2), 0.0
+        # after a proven fraud nothing is held back for them any more: it all settles against what they owe
+        is_held = not penalties and o.status == "delivered" and (o.id in open_obj or (o.objection_until and now < o.objection_until))
+        net = round(to_p - from_p, 2)
+        if is_held:
+            held = round(held + net, 2)
+        else:
+            due_to_partner = round(due_to_partner + to_p, 2)
+            due_from_partner = round(due_from_partner + from_p, 2)
+        lines.append({"order_id": o.id, "title": o.title, "total": o.total, "tow_fee": o.tow_fee, "status": o.status,
+                      "paid_to": "partner" if partner_holds_cash else "terbas", "commission": commission, "loyalty": loyalty,
+                      "points_payout": payout, "net": net, "held": bool(is_held),
+                      "objection_open": o.id in open_obj,
+                      "release_at": o.objection_until.isoformat() if is_held and o.objection_until else None,
+                      "delivered_at": o.delivered_at and o.delivered_at.isoformat()})
+    settled = db.scalars(select(PartnerSettlement).where(PartnerSettlement.partner_id == partner_id)
+                         .order_by(PartnerSettlement.id.desc())).all()
+    paid_to = round(sum(s.amount for s in settled if s.amount > 0), 2)
+    received = round(-sum(s.amount for s in settled if s.amount < 0), 2)
+    penalty_total = round(sum(x.amount for x in penalties), 2)
+    balance = round(due_to_partner - due_from_partner - penalty_total - paid_to + received, 2)
+    return {"due_to_partner": due_to_partner, "due_from_partner": due_from_partner, "held": held,
+            "penalties": penalty_total,
+            "penalty_cases": [{"amount": x.amount, "reason": x.reason, "order_id": x.order_id,
+                               "at": x.created_at.isoformat()} for x in penalties],
+            "paid_to_partner": paid_to, "received_from_partner": received,
+            "balance": balance,  # + Terbas owes the partner, - the partner owes Terbas
+            "lines": lines[:200],
+            "settlements": [{"amount": s.amount, "note": s.note, "at": s.created_at.isoformat()} for s in settled[:50]]}

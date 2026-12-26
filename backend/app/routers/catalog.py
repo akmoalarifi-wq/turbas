@@ -12,7 +12,7 @@ from ..models import (
     VehicleModel, utcnow,
 )
 from ..security import Principal, current_principal
-from ..services import area_names, brand_group, car_owner_ok, offer_fit, partner_ratings, public_partner
+from ..services import area_names, brand_group, car_owner_ok, offer_fit, partner_ratings, public_partner, rates, shown_grade
 from ..storage import get_storage
 
 router = APIRouter(tags=["catalog"])
@@ -41,7 +41,9 @@ def home(db: Session = Depends(get_db)):
         or_(Promotion.starts_at.is_(None), Promotion.starts_at <= now),
         or_(Promotion.ends_at.is_(None), Promotion.ends_at >= now),
     )).all()
+    r = rates(db)
     return {
+        "tow": {"fee": r["tow_fee"], "max_km": r["tow_max_km"]},
         "sections": SECTIONS,
         "promotions": [{"id": p.id, "title": p.title, "body": p.body, "offer_id": p.offer_id,
                         "product_id": p.product_id} for p in promos],
@@ -184,7 +186,7 @@ def products(
     ratings = partner_ratings(db, list({p.id for _, p in rows}))
     names = area_names(db)
     out = [{
-        "id": pr.id, "kind": pr.kind, "name": pr.name, "brand": pr.brand, "grade": pr.grade,
+        "id": pr.id, "kind": pr.kind, "name": pr.name, "brand": pr.brand, "grade": shown_grade(db, pr),
         "part_number": pr.part_number, "price": pr.price, "warranty_days": pr.warranty_days,
         "tire_size": f"{pr.tire_width}/{pr.tire_aspect}R{pr.tire_rim}" if pr.tire_width else None,
         "battery_ah": pr.battery_ah, "viscosity": pr.viscosity, "volume_l": pr.volume_l,

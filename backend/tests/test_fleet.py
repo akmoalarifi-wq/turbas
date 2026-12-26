@@ -42,7 +42,7 @@ def test_fleet_wallet_approval_and_dashboard(client):
     # a tow truck pushes this one over the manager's limit: it waits for approval and the workshop can't see it
     big = client.post("/api/v1/orders", headers=driver, json={"offer_id": off["id"], "car_id": car, "tow": True,
                                                                 "tow_address": "مستودع الشركة، حي السلي"}).json()
-    assert big["approval"] == "pending" and big["tow_fee"] == 150
+    assert big["approval"] == "pending" and big["tow_fee"] == 120
     ws = login(client, "0500000001", role="partner")
     assert client.get(f"/api/v1/orders/{big['id']}", headers=ws).status_code == 404
     assert client.post(f"/api/v1/orders/{big['id']}/approval/approve", headers=driver).status_code == 403

@@ -65,7 +65,10 @@ const tabs = {
     const s = await api("/admin/stats");
     view().append(table([s], [["customers", "عملاء"], ["partners", "شركاء"], ["orders", "طلبات"],
       ["delivered_paid", "مكتملة ومدفوعة"], ["sales", "مبيعات"], ["commission", "عمولة"], ["points_payouts", "مدفوع عن النقاط"],
-      ["cancel_requests_waiting", "طلبات إلغاء تنتظر"]]));
+      ["cancel_requests_waiting", "طلبات إلغاء تنتظر"], ["objections_waiting", "اعتراضات تنتظر"]]));
+    view_append(el("h3", "السطحات"));
+    view_append(table([{ ...s.tows, terbas: Math.round((s.tows.collected - s.tows.to_drivers) * 100) / 100 }],
+      [["count", "عددها"], ["collected", "انحصل من العملاء"], ["to_drivers", "للسواقين"], ["terbas", "لترباس"]]));
     const f = s.loyalty_fund;
     view_append(el("h3", "صندوق نقاط الولاء (5% من الورش)"));
     view_append(table([f], [["from_partners", "من الورش والمحلات"], ["from_terbas_bonus", "من ترباس (مكافآت الفئات)"],
@@ -116,11 +119,60 @@ const tabs = {
       view_append(form([], "ارفض", async () => { await api(`/admin/withdrawals/${r.id}`, { body: { confirm: false } }); tabs.withdrawals(); }));
     }));
   },
+  async objections() {
+    const rows = await api("/admin/objections");
+    view().append(el("p", "العميل يعترض خلال 3 أيام من تسليم الشغل، أو 7 أيام للقطعة اللي ما استخدمها. فلوس الورشة أو المحل محجوزة لين تقرر. الضمان يبقى بعدها مثل ما هو."));
+    view_append(table(rows, [["order_id", "الطلب"], ["title", "الخدمة"], ["total", "المبلغ"], ["partner", "الورشة/المحل"],
+      ["customer", "العميل"], ["reason", "سبب الاعتراض"], [(r) => ({ open: "ينتظر", refunded: "استرجع للعميل", released: "انصرف للورشة" }[r.status]), "الحالة"]], (r) => {
+      if (r.status !== "open") return;
+      view_append(el("h3", `اعتراض على طلب #${r.order_id}`));
+      view_append(form([["note", "ملاحظة القرار"]], "رجّع الفلوس للعميل", async (d) => {
+        await api(`/admin/objections/${r.id}`, { body: { decision: "refund", note: d.note } }); tabs.objections(); }));
+      view_append(form([["note", "ملاحظة القرار"]], "اصرفها للورشة/المحل", async (d) => {
+        await api(`/admin/objections/${r.id}`, { body: { decision: "release", note: d.note } }); tabs.objections(); }));
+    }));
+  },
+  async payouts() {
+    const rows = await api("/admin/payouts");
+    view().append(el("p", "الرصيد بالموجب: ترباس عليها للشريك. بالسالب: الشريك عليه لترباس. المحجوز ينتظر انتهاء مدة الاعتراض. اضغط على شريك تشوف كشفه."));
+    view_append(table(rows, [["partner", "الشريك"], ["due_to_partner", "له"], ["due_from_partner", "عليه"], ["held", "محجوز"],
+      ["paid_to_partner", "دفعنا له"], ["received_from_partner", "استلمنا منه"], ["balance", "الرصيد"]], async (r) => {
+      const st = await api(`/admin/partners/${r.partner_id}/statement`);
+      view_append(el("h3", `كشف ${r.partner}`));
+      if (st.penalties) view_append(el("p", `غرامات غش: ${st.penalties} ريال`, { class: "err" }));
+      view_append(table(st.lines, [["order_id", "الطلب"], ["title", "الخدمة"], ["total", "المبلغ"], ["tow_fee", "سطحة"],
+        [(x) => (x.paid_to === "partner" ? "الشريك (كاش)" : "ترباس"), "استلم الفلوس"], ["commission", "عمولة"], ["loyalty", "ولاء"],
+        ["points_payout", "عن النقاط"], ["net", "الصافي"], [(x) => (x.held ? (x.objection_open ? "اعتراض مفتوح" : "محجوز") : x.status === "refunded" ? "مسترجع" : "مستحق"), "الحالة"]]));
+      view_append(form([["direction", "الاتجاه", [["to_partner", "دفعنا للشريك"], ["from_partner", "استلمنا من الشريك"]]],
+        ["amount", "المبلغ", "number"], ["note", "ملاحظة (رقم التحويل)"]], "سجّل الدفعة", async (d) => {
+        await api(`/admin/partners/${r.partner_id}/settlement`, { body: { direction: d.direction, amount: Number(d.amount), note: d.note } }); tabs.payouts();
+      }));
+      view_append(el("h3", "تسجيل غش قطع أصلية (يدوي، بدليل)"));
+      view_append(el("p", "يرجع للعميل فلوسه كاملة، ويوقف حساب المحل، وتنضاف الغرامة على المحل وتنخصم من فلوسه المحجوزة والباقي دين عليه. لا تسجلها إلا بدليل مثل تقرير الوكيل."));
+      view_append(form([["order_id", "رقم الطلب", "number"], ["reason", "وش اللي صار"], ["evidence", "الدليل (مثلاً تقرير الوكيل)"]], "سجّل حالة الغش", async (d) => {
+        if (!confirm("متأكد؟ بيتوقف المحل وتنضاف الغرامة")) return;
+        await api(`/admin/partners/${r.partner_id}/fraud`, { body: { order_id: num(d.order_id), reason: d.reason, evidence: d.evidence } }); tabs.payouts();
+      }));
+    }));
+  },
+  async genuine() {
+    const rows = await api("/admin/genuine-invoices");
+    view().append(el("p", "وافق بس إذا QR الفاتورة يطلع اسم الوكيل أو الموزع المعتمد ورقمه الضريبي، والقطعة والكمية مطابقة. المحل يقدر يبيع أصلي بقد الكمية بس، والزايد يطلع تجاري."));
+    view_append(table(rows, [["partner", "المحل"], ["product", "القطعة"], ["part_number", "رقم القطعة"], ["supplier_name", "المورد"],
+      ["supplier_vat", "رقمه الضريبي"], ["quantity", "الكمية"], [(r) => ({ pending: "ينتظر", approved: "معتمدة", rejected: "مرفوضة" }[r.status]), "الحالة"]], (r) => {
+      const f = el("figure"); const img = el("img"); img.src = r.image_url; img.alt = "فاتورة الوكيل"; f.append(img); view_append(f);
+      if (r.status !== "pending") return;
+      view_append(form([["note", "ملاحظة"]], "اعتمد الفاتورة", async (d) => {
+        await api(`/admin/genuine-invoices/${r.id}`, { body: { approve: true, note: d.note } }); tabs.genuine(); }));
+      view_append(form([["note", "سبب الرفض"]], "ارفض", async (d) => {
+        await api(`/admin/genuine-invoices/${r.id}`, { body: { approve: false, note: d.note } }); tabs.genuine(); }));
+    }));
+  },
   async rates() {
     const rows = await api("/admin/rates");
     const v = view();
     v.append(el("p", "النسب تنطبق على الطلبات الجديدة بس، وكل طلب قديم يبقى على نسبته."));
-    rows.forEach((r) => v.append(form([["percent", `${r.label} (الحين ${r.percent}${r.unit === "SAR" ? " ريال" : "%"})`, "number"]], "حفظ", async (d) => {
+    rows.forEach((r) => v.append(form([["percent", `${r.label} (الحين ${r.percent}${r.unit === "SAR" ? " ريال" : r.unit === "km" ? " كم" : "%"})`, "number"]], "حفظ", async (d) => {
       // an empty box would save 0%, and Terbas would earn nothing from every new order
       if (d.percent === "") throw new Error("اكتب النسبة أول");
       if (!confirm(`${r.label}: من ${r.percent} إلى ${d.percent}؟`)) return;

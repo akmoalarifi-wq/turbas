@@ -12,7 +12,7 @@ from ..config import get_settings
 from ..db import get_db
 from ..models import (
     CancelRequest, Car, Company, Message, Offer, Order, OrderAddon, OrderPhoto, Partner, PointsEntry, Product, Redemption, Report, Review,
-    ServiceDef, User, WarrantyReview, utcnow,
+    ServiceDef, User, WarrantyReview, utcnow, Objection, Invoice,
 )
 from ..invoices import invoice_out, issue_invoice
 from ..storage import MAX_BYTES, get_storage, sniff
@@ -20,7 +20,7 @@ from ..security import Principal, current_principal, require_customer, require_p
 from ..services import (
     LOCK, apply_no_show_rule, award_points_if_due, best_offer_for_car, car_owner_ok, car_summary, company_spend, lock_wallet,
     partner_ratings, undo_order, wallet_charge, mask_contacts, order_rates,
-    points_balance, redemption_points, reward_for,
+    points_balance, redemption_points, reward_for, objection_window_open, partner_base, rates,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -143,7 +143,13 @@ def _view(db: Session, o: Order, role: str) -> dict:
     d["photos"] = {ph.kind: st.url(ph.image_key) for ph in db.scalars(select(OrderPhoto).where(OrderPhoto.order_id == o.id)
                                                                        .order_by(OrderPhoto.id))}
     d["photos_required"] = _needs_photos(db, o)
-    d["has_invoice"] = o.status == "delivered" and o.payment_status == "paid"
+    d["has_invoice"] = (o.status == "delivered" and o.payment_status == "paid") or (
+        o.status == "refunded" and db.scalar(select(Invoice.id).where(Invoice.order_id == o.id)) is not None)
+    ob = db.scalar(select(Objection).where(Objection.order_id == o.id))
+    d["objection"] = {"status": ob.status, "reason": ob.reason, "note": ob.decision_note} if ob else None
+    d["objection_until"] = o.objection_until and o.objection_until.isoformat()
+    d["can_object"] = role == "customer" and not ob and o.payment_status == "paid" and objection_window_open(o)
+    d["money_held"] = o.status == "delivered" and ((ob is not None and ob.status == "open") or objection_window_open(o))
     d.update(tow=o.tow, tow_fee=o.tow_fee, approval=o.approval, company=bool(o.company_id))
     if o.tow and (role != "partner" or o.status in ("confirmed", "in_progress", "delivered")):
         d["tow_address"] = o.tow_address
@@ -164,9 +170,9 @@ def _view(db: Session, o: Order, role: str) -> dict:
         u = db.get(User, o.user_id)
         d["customer_name"] = (u.name.split()[0] if u and u.name else "عميل")
         d["commission_rate"] = o.commission_rate
-        d["commission"] = round(o.total * o.commission_rate, 2)
+        d["commission"] = round(partner_base(o) * o.commission_rate, 2)
         d["loyalty_rate"] = o.loyalty_rate
-        d["loyalty"] = round(o.total * o.loyalty_rate, 2)
+        d["loyalty"] = round(partner_base(o) * o.loyalty_rate, 2)
         cr = db.scalar(select(CancelRequest).where(CancelRequest.order_id == o.id).order_by(CancelRequest.id.desc()).limit(1))
         d["cancel_request"] = {"status": cr.status, "reason": cr.reason, "note": cr.decision_note} if cr else None
         if o.delivery_address and o.status in ("confirmed", "in_progress", "delivered"):
@@ -180,7 +186,27 @@ def _view(db: Session, o: Order, role: str) -> dict:
 
 
 STATUS_AR = {"confirmed": "تم قبول طلبك", "in_progress": "بدأ الشغل على طلبك", "delivered": "تم تسليم طلبك",
-             "cancelled": "انلغى الطلب"}
+             "cancelled": "انلغى الطلب", "refunded": "استرجعت فلوس طلبك"}
+
+
+class ObjectionIn(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+@router.post("/{order_id}/objection", status_code=201)
+def object_to_order(order_id: int, body: ObjectionIn, bg: BackgroundTasks, p: Principal = Depends(require_customer),
+                    db: Session = Depends(get_db)):
+    """Within 3 days of a job (7 for an unused part) the customer can say it wasn't right. The partner's money stays held
+    until Terbas decides; the warranty is separate and stays as it is."""
+    o = _load(db, order_id, p, change=True)
+    if db.scalar(select(Objection.id).where(Objection.order_id == o.id)):
+        raise HTTPException(409, "اعترضت على هالطلب من قبل")
+    if o.payment_status != "paid" or not objection_window_open(o):
+        raise HTTPException(409, "مدة الاعتراض خلصت. لو فيه مشكلة بالشغل، الضمان يغطيك، كلم الدعم الفني")
+    db.add(Objection(order_id=o.id, user_id=o.user_id, partner_id=o.partner_id, reason=mask_contacts(body.reason.strip(), 500)))
+    db.commit()
+    _notify(bg, db, "partner", o.partner_id, "اعتراض على طلب", f"#{o.id} · {o.title}. ترباس تراجع الاعتراض والمبلغ محجوز لين القرار.", o.id)
+    return _view(db, o, "customer")
 
 
 def _notify(bg: BackgroundTasks, db: Session, role: str, subject_id: int, title: str, body: str, order_id: int):
@@ -232,7 +258,8 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
               points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid",
               delivery_address=mask_contacts(body.delivery_address.strip(), 300) if body.delivery_option != "pickup" else "",
               customer_note=mask_contacts(body.note.strip(), 500), company_id=company.id if company else None,
-              tow=body.tow, tow_fee=get_settings().tow_fee if body.tow else 0.0,
+              tow=body.tow, tow_fee=rates(db)["tow_fee"] if body.tow else 0.0,
+              tow_driver_share=rates(db)["tow_driver_share"] if body.tow else 0.0,
               tow_address=mask_contacts(body.tow_address.strip(), 300) if body.tow else "")
     redemption = None
     if body.offer_id:
@@ -270,7 +297,7 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
         o.warranty_days = pr.warranty_days
         o.delivery_fee = {"pickup": 0, "to_workshop": s.delivery_fee_to_workshop,
                           "to_customer": s.delivery_fee_to_customer}[body.delivery_option]
-    o.commission_rate, o.loyalty_rate = order_rates(db, partner.kind, pr if body.product_id else None)
+    o.commission_rate, o.loyalty_rate, o.genuine = order_rates(db, partner.kind, pr if body.product_id else None, o.quantity)
     o.total = round(o.labor_price + o.parts_price + o.delivery_fee + o.tow_fee - o.points_discount, 2)
     if body.expected_total is not None and abs(body.expected_total - o.total) > 0.011:
         raise HTTPException(409, f"السعر تغيّر، والإجمالي الحين {o.total:.2f} ريال. راجعه وأرسل مرة ثانية لو يناسبك")
@@ -356,6 +383,8 @@ def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "
             o.appointment_at = _utc(body.appointment_at)
     if to == "delivered":
         o.delivered_at = utcnow()
+        days = get_settings().objection_days_shop if o.product_id else get_settings().objection_days_workshop
+        o.objection_until = o.delivered_at + timedelta(days=days)
         if o.payment_method in ("wallet", "company") or o.total <= 0:
             o.payment_status = "paid"  # already taken from the wallet / company account, or covered by points
         award_points_if_due(db, o)

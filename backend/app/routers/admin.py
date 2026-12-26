@@ -13,12 +13,13 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..models import (
     Area, CancelRequest, Company, Message, Order, Partner, Promotion, RateSetting, Report, Reward, ServiceDef, TopupRequest,
-    User, WalletEntry, WarrantyReview, WithdrawRequest, utcnow,
+    User, WalletEntry, WarrantyReview, WithdrawRequest, Objection, PartnerSettlement, GenuineInvoice, PartnerPenalty, Product, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
+from ..storage import get_storage
 from ..services import (
-    LOCK, RATE_KEYS, RATE_MAX, SAR_KEYS, apply_no_show_rule, company_spend, lock_wallet, loyalty_fund, rates, topup_bonus_rate, undo_order,
-    wallet_balance,
+    LOCK, RATE_KEYS, RATE_MAX, SAR_KEYS, UNITS, apply_no_show_rule, company_spend, lock_wallet, loyalty_fund, rates, topup_bonus_rate, undo_order,
+    wallet_balance, partner_statement, refund_order,
 )
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -67,7 +68,10 @@ def stats(db: Session = Depends(get_db)):
         "delivered_paid": db.scalar(select(func.count()).select_from(paid)),
         "sales": round(float(db.scalar(select(func.coalesce(func.sum(paid.c.total), 0)))), 2),
         "commission": round(float(db.scalar(select(func.coalesce(
-            func.sum(paid.c.total * paid.c.commission_rate), 0)))), 2),
+            func.sum((paid.c.total - paid.c.tow_fee) * paid.c.commission_rate), 0)))), 2),
+        "tows": {"count": db.scalar(select(func.count()).select_from(paid).where(paid.c.tow_fee > 0)),
+                 "collected": round(float(db.scalar(select(func.coalesce(func.sum(paid.c.tow_fee), 0)))), 2),
+                 "to_drivers": round(float(db.scalar(select(func.coalesce(func.sum(paid.c.tow_driver_share), 0)))), 2)},
         "points_payouts": fund["payouts"],  # finished jobs only: a cancelled one is never paid out
         "loyalty_fund": fund,
         "wallets": {"bonus_paid_by_terbas": round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
@@ -76,6 +80,7 @@ def stats(db: Session = Depends(get_db)):
                 WalletEntry.kind == "forfeit")) or 0), 2),
             "withdrawals_waiting": db.scalar(select(func.count()).select_from(WithdrawRequest).where(WithdrawRequest.status == "pending")),
             "topups_waiting": db.scalar(select(func.count()).select_from(TopupRequest).where(TopupRequest.status == "pending"))},
+        "objections_waiting": db.scalar(select(func.count()).select_from(Objection).where(Objection.status == "open")),
         "cancel_requests_waiting": db.scalar(select(func.count()).select_from(CancelRequest).where(CancelRequest.status == "pending")),
     }
 
@@ -83,7 +88,7 @@ def stats(db: Session = Depends(get_db)):
 @router.get("/rates")
 def get_rates(db: Session = Depends(get_db)):
     r = rates(db)
-    return [{"key": k, "label": label, "unit": "SAR" if k in SAR_KEYS else "%",
+    return [{"key": k, "label": label, "unit": UNITS.get(k, "SAR") if k in SAR_KEYS else "%",
              "percent": round(r[k], 2) if k in SAR_KEYS else round(r[k] * 100, 2)} for k, label in RATE_KEYS.items()]
 
 
@@ -98,6 +103,9 @@ def set_rate(key: str, body: RateIn, db: Session = Depends(get_db)):
         raise HTTPException(404, "غير موجود")
     if key in SAR_KEYS:
         value = body.percent
+        r = rates(db)
+        if (key == "tow_driver_share" and value > r["tow_fee"]) or (key == "tow_fee" and value < r["tow_driver_share"]):
+            raise HTTPException(422, "نصيب السواق لازم يكون أقل من سعر السطحة")
     else:
         if body.percent > RATE_MAX.get(key, 40):
             raise HTTPException(422, f"الحد الأعلى {RATE_MAX.get(key, 40)}%")
@@ -264,6 +272,134 @@ def decide_withdrawal(wid: int, body: WithdrawDecisionIn, db: Session = Depends(
     w.status, w.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
     db.commit()
     return {"ok": True, "balance": wallet_balance(db, w.owner_type, w.owner_id)}
+
+
+@router.get("/objections")
+def objections(db: Session = Depends(get_db)):
+    out = []
+    for ob in db.scalars(select(Objection).order_by(Objection.id.desc()).limit(200)):
+        o, pt, u = db.get(Order, ob.order_id), db.get(Partner, ob.partner_id), db.get(User, ob.user_id)
+        out.append({"id": ob.id, "order_id": o.id, "title": o.title, "total": o.total, "payment_method": o.payment_method,
+                    "partner": f"{pt.legal_name} ({pt.code})", "customer": (u.name or "عميل") if u else "محذوف",
+                    "reason": ob.reason, "status": ob.status, "note": ob.decision_note, "at": ob.created_at.isoformat()})
+    return out
+
+
+class ObjectionDecisionIn(BaseModel):
+    decision: Literal["refund", "release"]
+    note: str = Field(default="", max_length=300)
+
+
+@router.post("/objections/{oid}")
+def decide_objection(oid: int, body: ObjectionDecisionIn, db: Session = Depends(get_db)):
+    """Refund: the order is undone and the customer gets everything back. Release: the money goes to the partner."""
+    ob = db.scalar(select(Objection).where(Objection.id == oid).with_for_update())
+    if not ob or ob.status != "open":
+        raise HTTPException(404, "ما فيه اعتراض ينتظر")
+    o = db.get(Order, ob.order_id, populate_existing=True, with_for_update=LOCK)
+    if body.decision == "refund":
+        if o.status != "delivered":
+            raise HTTPException(409, "الطلب مو بحالة تقبل الاسترجاع")
+        refund_order(db, o)
+    ob.status = "refunded" if body.decision == "refund" else "released"
+    ob.decision_note, ob.decided_at = body.note.strip(), utcnow()
+    db.commit()
+    return {"ok": True, "order_status": o.status, "payment_status": o.payment_status}
+
+
+@router.get("/genuine-invoices")
+def genuine_invoices(db: Session = Depends(get_db)):
+    st, out = get_storage(), []
+    for i in db.scalars(select(GenuineInvoice).order_by(GenuineInvoice.id.desc()).limit(200)):
+        pt, pr = db.get(Partner, i.partner_id), db.get(Product, i.product_id)
+        out.append({"id": i.id, "partner": f"{pt.legal_name} ({pt.code})", "product": pr.name if pr else "",
+                    "part_number": pr.part_number if pr else "", "supplier_name": i.supplier_name, "supplier_vat": i.supplier_vat,
+                    "quantity": i.quantity, "status": i.status, "note": i.note, "image_url": st.url(i.image_key),
+                    "at": i.created_at.isoformat()})
+    return out
+
+
+class GenuineDecisionIn(BaseModel):
+    approve: bool
+    note: str = Field(default="", max_length=300)
+
+
+@router.post("/genuine-invoices/{iid}")
+def decide_genuine_invoice(iid: int, body: GenuineDecisionIn, db: Session = Depends(get_db)):
+    """Approve only after the invoice's QR shows a dealer or authorised distributor and the part and quantity match."""
+    i = db.scalar(select(GenuineInvoice).where(GenuineInvoice.id == iid).with_for_update())
+    if not i or i.status != "pending":
+        raise HTTPException(404, "ما فيه فاتورة تنتظر")
+    i.status, i.note, i.decided_at = ("approved" if body.approve else "rejected"), body.note.strip(), utcnow()
+    db.commit()
+    return {"ok": True}
+
+
+class FraudIn(BaseModel):
+    order_id: int | None = None
+    reason: str = Field(min_length=10, max_length=500)
+    evidence: str = Field(min_length=5, max_length=500)  # e.g. the dealer's report on the part
+
+
+@router.post("/partners/{pid}/fraud", status_code=201)
+def record_fraud(pid: int, body: FraudIn, db: Session = Depends(get_db)):
+    """Never automatic: the admin records a proven case of fake parts sold as genuine, with the reason and evidence.
+    The customer gets the whole order back, the shop is suspended, and the penalty is added to what it owes
+    (taken from money held for it first, the rest stays as a debt)."""
+    pt = db.get(Partner, pid)
+    if not pt:
+        raise HTTPException(404, "غير موجود")
+    if body.order_id is not None:
+        o = db.get(Order, body.order_id, populate_existing=True, with_for_update=LOCK)
+        if not o or o.partner_id != pid:
+            raise HTTPException(404, "الطلب مو لهالمحل")
+        if o.status == "delivered":
+            refund_order(db, o)
+            ob = db.scalar(select(Objection).where(Objection.order_id == o.id, Objection.status == "open"))
+            if ob:
+                ob.status, ob.decision_note, ob.decided_at = "refunded", "غش قطع أصلية", utcnow()
+    pt.active = False
+    db.add(PartnerPenalty(partner_id=pid, order_id=body.order_id, amount=rates(db)["fraud_penalty"],
+                          reason=body.reason.strip(), evidence=body.evidence.strip()))
+    db.commit()
+    return partner_statement(db, pid)
+
+
+@router.get("/payouts")
+def payouts(db: Session = Depends(get_db)):
+    """Per partner: what Terbas owes them, what they owe Terbas, and what's still held for objections."""
+    out = []
+    for pt in db.scalars(select(Partner).order_by(Partner.code)):
+        st = partner_statement(db, pt.id)
+        if not st["lines"] and not st["settlements"]:
+            continue
+        out.append({"partner_id": pt.id, "partner": f"{pt.legal_name} ({pt.code})", **{k: st[k] for k in (
+            "due_to_partner", "due_from_partner", "held", "paid_to_partner", "received_from_partner", "balance")}})
+    return out
+
+
+@router.get("/partners/{pid}/statement")
+def statement(pid: int, db: Session = Depends(get_db)):
+    if not db.get(Partner, pid):
+        raise HTTPException(404, "غير موجود")
+    return partner_statement(db, pid)
+
+
+class SettlementIn(BaseModel):
+    direction: Literal["to_partner", "from_partner"]
+    amount: float = Field(gt=0, le=10_000_000)
+    note: str = Field(default="", max_length=200)
+
+
+@router.post("/partners/{pid}/settlement", status_code=201)
+def settle(pid: int, body: SettlementIn, db: Session = Depends(get_db)):
+    """Record money that actually moved: Terbas paid the partner, or the partner paid Terbas."""
+    if not db.get(Partner, pid):
+        raise HTTPException(404, "غير موجود")
+    amount = round(body.amount if body.direction == "to_partner" else -body.amount, 2)
+    db.add(PartnerSettlement(partner_id=pid, amount=amount, note=body.note.strip()))
+    db.commit()
+    return partner_statement(db, pid)
 
 
 @router.get("/cancel-requests")

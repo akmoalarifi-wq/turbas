@@ -1,4 +1,4 @@
-from tests.conftest import add_part_photos, login
+from tests.conftest import back_genuine, add_part_photos, login
 from tests.test_flow import _car
 
 
@@ -47,6 +47,7 @@ def test_shop_rates_and_points(client):
     for grade in ("تجاري", "أصلي"):
         ids[grade] = client.post("/api/v1/partner/products", headers=ps, json={
             "kind": "parts", "name": f"فحمات {grade}", "grade": grade, "price": 200, "stock": 5}).json()["id"]
+    back_genuine(client, ps, ids["أصلي"])
     for grade, rate in (("تجاري", 0.10), ("أصلي", 0.06)):
         oo = client.post("/api/v1/orders", headers=cust, json={"product_id": ids[grade], "car_id": car}).json()
         assert client.get(f"/api/v1/orders/{oo['id']}", headers=ps).json()["commission_rate"] == rate
@@ -55,9 +56,11 @@ def test_shop_rates_and_points(client):
 def test_admin_changes_rates_for_new_orders(client):
     admin = login(client, "0555555555", role="admin")
     rows = {r["key"]: r["percent"] for r in client.get("/api/v1/admin/rates", headers=admin).json()}
-    assert rows == {"commission_workshop": 15, "loyalty_workshop": 5, "commission_parts_commercial": 10,
-                    "commission_genuine": 6, "loyalty_shop": 2, "wallet_bonus": 1,
-                    "wallet_bonus_company": 2, "wallet_bonus_transfer": 3, "topup_bonus_min": 500}
+    expected = {"commission_workshop": 15, "loyalty_workshop": 5, "commission_parts_commercial": 10,
+                "commission_genuine": 6, "loyalty_shop": 2, "wallet_bonus": 1, "wallet_bonus_company": 2,
+                "wallet_bonus_transfer": 3, "topup_bonus_min": 500, "tow_fee": 120, "tow_driver_share": 100,
+                "tow_max_km": 25, "fraud_penalty": 10000}
+    assert {k: rows[k] for k in expected} == expected
     assert client.put("/api/v1/admin/rates/wallet_bonus", headers=admin, json={"percent": 4}).status_code == 422
     assert client.put("/api/v1/admin/rates/topup_bonus_min", headers=admin, json={"percent": 1000}).status_code == 200
     assert {r["key"]: r["percent"] for r in client.get("/api/v1/admin/rates", headers=admin).json()}["topup_bonus_min"] == 1000

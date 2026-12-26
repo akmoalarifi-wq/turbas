@@ -58,3 +58,14 @@ def add_part_photos(c, partner_headers, order_id):
         r = c.post(f"/api/v1/orders/{order_id}/photos/{kind}", headers=partner_headers,
                    files={"file": ("p.png", PNG, "image/png")})
         assert r.status_code == 201, r.text
+
+
+def back_genuine(c, shop_headers, product_id, quantity=10):
+    """A shop accepts the genuine-parts terms, uploads a dealer invoice for the part, and the admin approves it."""
+    assert c.post("/api/v1/partner/genuine/terms", headers=shop_headers).status_code == 200
+    r = c.post("/api/v1/partner/genuine/invoices", headers=shop_headers, files={"file": ("inv.png", PNG, "image/png")},
+               data={"product_id": str(product_id), "quantity": str(quantity), "supplier_name": "وكيل تويوتا",
+                     "supplier_vat": "300000000000003"})
+    assert r.status_code == 201, r.text
+    admin = login(c, "0555555555", role="admin")
+    assert c.post(f"/api/v1/admin/genuine-invoices/{r.json()['id']}", headers=admin, json={"approve": True}).status_code == 200

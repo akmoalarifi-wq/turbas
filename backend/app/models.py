@@ -78,6 +78,8 @@ class Partner(Base):
     vat_number: Mapped[str] = mapped_column(String(15), default="")  # 15 digits when VAT-registered; printed on invoices
     cr_number: Mapped[str] = mapped_column(String(20), default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # agreed in the app to the genuine-parts terms (invoice proof, refund and a penalty if caught faking)
+    genuine_terms_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     __table_args__ = (CheckConstraint(f"kind IN {PARTNER_KINDS}", name="partner_kind"),)
@@ -251,6 +253,8 @@ class Order(Base):
     approval: Mapped[str] = mapped_column(String(10), default="")  # "" | pending | approved | rejected (fleet manager)
     tow: Mapped[bool] = mapped_column(Boolean, default=False)  # tow truck takes the car to the workshop and back
     tow_fee: Mapped[float] = mapped_column(Float, default=0)
+    tow_driver_share: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")  # of tow_fee, the driver's
+    genuine: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")  # sold as genuine, backed by an invoice
     tow_address: Mapped[str] = mapped_column(String(300), default="")
     warranty_days: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(20), default="pending_confirm", index=True)
@@ -261,6 +265,8 @@ class Order(Base):
     cancelled_by: Mapped[str] = mapped_column(String(10), default="")
     appointment_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # after delivery the customer can object for a few days; the partner's money is held until then
+    objection_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     points_awarded: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
@@ -476,6 +482,60 @@ class WalletEntry(Base):
     bucket: Mapped[str] = mapped_column(String(5), default="cash", server_default="cash")
     note: Mapped[str] = mapped_column(String(200), default="")
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Objection(Base):
+    """The customer says the job or part wasn't right, within the window after delivery. Terbas decides:
+    refund the customer, or release the money to the partner."""
+    __tablename__ = "objections"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), unique=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    reason: Mapped[str] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(10), default="open")  # open | refunded | released
+    decision_note: Mapped[str] = mapped_column(String(300), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class GenuineInvoice(Base):
+    """A shop's purchase invoice from the dealer or an authorised distributor. Once the admin approves it, the shop can
+    sell that many of the part as genuine; past that quantity it sells as commercial."""
+    __tablename__ = "genuine_invoices"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
+    supplier_name: Mapped[str] = mapped_column(String(120))
+    supplier_vat: Mapped[str] = mapped_column(String(15), default="")
+    quantity: Mapped[int] = mapped_column(Integer)
+    image_key: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # pending | approved | rejected
+    note: Mapped[str] = mapped_column(String(300), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PartnerPenalty(Base):
+    """A proven case of selling fake parts as genuine, recorded by the admin with a reason and evidence."""
+    __tablename__ = "partner_penalties"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
+    amount: Mapped[float] = mapped_column(Float)
+    reason: Mapped[str] = mapped_column(String(500))
+    evidence: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class PartnerSettlement(Base):
+    """Money that actually moved between Terbas and a partner: + Terbas paid the partner, - the partner paid Terbas."""
+    __tablename__ = "partner_settlements"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    note: Mapped[str] = mapped_column(String(200), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
