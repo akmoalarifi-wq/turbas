@@ -8,7 +8,7 @@ import { Button, C, Card, Chip, ErrorText, Input, Loading, T } from "../componen
 type Wallet = { balance: number; cash: number; gift: number; withdrawable: number; owner: string; pending_withdrawal: { id: number; amount: number } | null; bonus: { base: number; transfer: number; min: number }; note: string;
   entries: { amount: number; kind: string; bucket: string; note: string; at: string }[]; pending_topups: { id: number; amount: number; method: string }[] };
 const KIND: Record<string, string> = { topup: "شحن", bonus: "🎁 هدية ترباس", spend: "طلب", refund: "إرجاع", payment: "سداد",
-  withdraw: "سحب", forfeit: "🎁 هدية المبلغ المسحوب", clawback: "خصم هدية" };
+  withdraw: "سحب", forfeit: "🎁 هدية انشالت", clawback: "خصم هدية" };
 
 /** المحفظة: prepaid credit with a bonus, for companies and individuals. */
 export default function WalletScreen() {
