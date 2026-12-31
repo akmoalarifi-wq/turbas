@@ -40,7 +40,8 @@ def _lines(db: Session, o: Order) -> list[dict]:
     if o.delivery_fee:
         lines.append({"title": "توصيل", "qty": 1, "amount": o.delivery_fee})
     if o.tow_fee:
-        lines.append({"title": "سطحة ذهاب ورجعة", "qty": 1, "amount": o.tow_fee})
+        lines.append({"title": ("سطحة هيدروليك" if o.tow_truck == "hydraulic" else "سطحة") +
+                      (" روحة" if o.tow_trip == "one_way" else " روحة ورجعة"), "qty": 1, "amount": o.tow_fee})
     if o.points_discount:
         lines.append({"title": "خصم نقاط الولاء", "qty": 1, "amount": -o.points_discount})
     return lines

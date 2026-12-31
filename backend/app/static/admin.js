@@ -168,6 +168,34 @@ const tabs = {
         await api(`/admin/genuine-invoices/${r.id}`, { body: { approve: false, note: d.note } }); tabs.genuine(); }));
     }));
   },
+  async cars() {
+    const rows = await api("/admin/unlisted-cars");
+    view().append(el("p", "سيارات كتبها العملاء لأنها مو بالقائمة. لين تضيفها، التطبيق يقول للعميل إنه ما يقدر يأكد المناسب لسيارته."));
+    if (!rows.length) view_append(el("p", "ما فيه سيارات تنتظر."));
+    rows.forEach((r) => {
+      const box = el("div", null, { class: "card" });
+      box.append(el("h4", `${r.make} ${r.model} · ${r.years.join("، ")} · ${r.cars} سيارة`));
+      const fields = [["model_ar", "اسم الموديل بالعربي"], ["model_en", "اسمه بالإنجليزي"], ["year_from", "من سنة"], ["year_to", "لين سنة"]];
+      if (!r.brand_id) fields.unshift(["brand_ar", "الماركة بالعربي"], ["brand_en", "الماركة بالإنجليزي"]);
+      box.append(form(fields, "أضفها للقائمة", async (d) => {
+        await api("/admin/vehicles", { body: { ...d, brand_id: r.brand_id, car_ids: r.car_ids,
+          year_from: Number(d.year_from), year_to: Number(d.year_to) } });
+        tabs.cars();
+      }));
+      view_append(box);
+    });
+  },
+  async tow() {
+    const rows = await api("/admin/tow-drivers");
+    view().append(el("p", "سواق السطحة اللي تتفق معه. من صفحة أي طلب فيه سطحة، تطلع لك رسالة جاهزة ترسلها له بالواتساب. أسعار السطحة ونصيب السواق تتعدل من تبويب النسب."));
+    view_append(table(rows.filter((d) => d.active), [["name", "الاسم"], ["phone", "الجوال"]], async (d) => {
+      if (!confirm(`تشيل ${d.name}؟`)) return;
+      await api(`/admin/tow-drivers/${d.id}`, { method: "DELETE" }); tabs.tow();
+    }));
+    view_append(form([["name", "اسم السواق"], ["phone", "جواله"]], "أضف السواق", async (d) => {
+      await api("/admin/tow-drivers", { body: d }); tabs.tow();
+    }));
+  },
   async rates() {
     const rows = await api("/admin/rates");
     const v = view();
@@ -278,9 +306,35 @@ async function openChat(orderId) {
       f.append(img, el("figcaption", PHOTO_NAMES[k] || k)); box.append(f); });
     v.append(el("h4", "صور القطع"), box);
   }
+  if (order.tow) v.append(await towBox(order));
   if (!msgs.length) v.append(el("p", "ما فيه رسائل"));
   msgs.forEach((m) => v.append(el("div", `${m.from === "customer" ? "العميل" : m.from === "partner" ? "الشريك" : "الإدارة"}: ${m.body}`,
     { class: "msg " + m.from })));
+}
+
+// The admin sends the tow driver the job by WhatsApp: the button only opens WhatsApp with the message ready.
+async function towBox(o) {
+  const box = el("div", null, { class: "card" });
+  const truck = o.tow_truck === "hydraulic" ? "سطحة هيدروليك" : "سطحة عادية";
+  box.append(el("h4", `${truck} ${o.tow_trip === "round" ? "روحة ورجعة" : "روحة"} · ${o.tow_fee} ريال`));
+  const drivers = (await api("/admin/tow-drivers")).filter((d) => d.active);
+  if (!drivers.length) { box.append(el("p", "أضف سواق السطحة من تبويب السطحة أول.")); return box; }
+  const lines = [
+    `السلام عليكم، طلب سطحة من ترباس #${o.id}`,
+    `النوع: ${truck}، ${o.tow_trip === "round" ? "روحة ورجعة" : "روحة بس"}`,
+    `مكان السيارة: ${o.tow_address || "-"}`,
+    `الورشة: ${o.provider_code || o.partner_name}${o.partner_area ? " · " + o.partner_area : ""}${o.partner_map_url ? "\n" + o.partner_map_url : ""}`,
+    `السيارة: ${o.car}${o.plate ? " · لوحة " + o.plate : ""}`,
+    `جوال العميل: ${(o.customer_phone || "").replace(/^\+966/, "0")}`,
+  ];
+  const text = lines.join("\n");
+  box.append(el("pre", text));
+  drivers.forEach((d) => {
+    const url = `https://wa.me/${d.phone.replace(/\D/g, "")}?text=${encodeURIComponent(text)}`;
+    box.append(el("a", `أرسلها بالواتساب لـ ${d.name}`, { href: url, target: "_blank", rel: "noopener", class: "button" }));
+  });
+  box.append(el("p", "الزر يفتح الواتساب والرسالة جاهزة، وأنت اللي ترسلها."));
+  return box;
 }
 
 async function openSupport(role, id, who) {

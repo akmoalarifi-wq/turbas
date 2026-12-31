@@ -13,13 +13,15 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..models import (
     Area, CancelRequest, Company, Message, Order, Partner, Promotion, RateSetting, Report, Reward, ServiceDef, TopupRequest,
-    User, WalletEntry, WarrantyReview, WithdrawRequest, Objection, PartnerSettlement, GenuineInvoice, PartnerPenalty, Product, utcnow,
+    User, WalletEntry, WarrantyReview, WithdrawRequest, Objection, PartnerSettlement, GenuineInvoice, PartnerPenalty, Product,
+    TowDriver, Car, VehicleBrand, VehicleModel, VehicleGeneration, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
 from ..storage import get_storage
+from ..services import TOW_KEYS
 from ..services import (
     LOCK, RATE_KEYS, RATE_MAX, SAR_KEYS, UNITS, apply_no_show_rule, company_spend, lock_wallet, loyalty_fund, rates, topup_bonus_rate, undo_order,
-    wallet_balance, partner_statement, refund_order,
+    wallet_balance, partner_statement, refund_order, settle_gift,
 )
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -104,7 +106,8 @@ def set_rate(key: str, body: RateIn, db: Session = Depends(get_db)):
     if key in SAR_KEYS:
         value = body.percent
         r = rates(db)
-        if (key == "tow_driver_share" and value > r["tow_fee"]) or (key == "tow_fee" and value < r["tow_driver_share"]):
+        pair = next((pr for pr in TOW_KEYS.values() if key in pr), None)
+        if pair and ((key == pair[1] and value > r[pair[0]]) or (key == pair[0] and value < r[pair[1]])):
             raise HTTPException(422, "نصيب السواق لازم يكون أقل من سعر السطحة")
     else:
         if body.percent > RATE_MAX.get(key, 40):
@@ -225,9 +228,9 @@ def decide_topup(topup_id: int, body: TopupDecisionIn, db: Session = Depends(get
     if body.confirm:
         amount = round(body.amount or t.amount, 2)
         bonus = round(amount * topup_bonus_rate(db, t.owner_type, t.method, amount), 2)
-        db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=amount, kind="topup", note="شحن رصيد"))
+        db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=amount, kind="topup", ref_id=t.id, note="شحن رصيد"))
         if bonus > 0:
-            db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=bonus, kind="bonus", bucket="gift",
+            db.add(WalletEntry(owner_type=t.owner_type, owner_id=t.owner_id, amount=bonus, kind="bonus", bucket="gift", ref_id=t.id,
                                note="هدية الشحن من ترباس"))
     db.commit()
     return {"ok": True, "balance": wallet_balance(db, t.owner_type, t.owner_id)}
@@ -255,7 +258,7 @@ class WithdrawDecisionIn(BaseModel):
 
 @router.post("/withdrawals/{wid}")
 def decide_withdrawal(wid: int, body: WithdrawDecisionIn, db: Session = Depends(get_db)):
-    """Confirm after sending the money back to the account it came from. The gift balance disappears."""
+    """Confirm after sending the money back to the account it came from. The gift that came with that cash goes."""
     w = db.get(WithdrawRequest, wid)
     if w:
         lock_wallet(db, w.owner_type, w.owner_id)  # an order being cancelled right now may add to what comes back
@@ -268,10 +271,102 @@ def decide_withdrawal(wid: int, body: WithdrawDecisionIn, db: Session = Depends(
                                      ("forfeit", "gift", w.gift_forfeited)):
             if amount > 0:
                 db.add(WalletEntry(owner_type=w.owner_type, owner_id=w.owner_id, amount=amount, kind=kind, bucket=bucket,
-                                   note="رفض السحب، رجع الرصيد"))
+                                   ref_id=w.id, note="رفض السحب، رجع الرصيد"))
+        settle_gift(db, w.owner_type, w.owner_id)
     w.status, w.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
     db.commit()
     return {"ok": True, "balance": wallet_balance(db, w.owner_type, w.owner_id)}
+
+
+@router.get("/unlisted-cars")
+def unlisted_cars(db: Session = Depends(get_db)):
+    """Cars customers typed in because their make or model wasn't in the list, grouped so the admin can add each once."""
+    groups: dict[tuple[str, str], dict] = {}
+    for c in db.scalars(select(Car).where(Car.model_id.is_(None)).order_by(Car.id)):
+        b = db.get(VehicleBrand, c.brand_id) if c.brand_id else None
+        make = b.name_ar if b else c.custom_make
+        key = (make.strip().lower(), c.custom_model.strip().lower())
+        g = groups.setdefault(key, {"brand_id": c.brand_id, "make": make, "model": c.custom_model, "years": set(),
+                                    "car_ids": []})
+        g["years"].add(c.year)
+        g["car_ids"].append(c.id)
+    return [{**g, "years": sorted(g["years"]), "cars": len(g["car_ids"])} for g in groups.values()]
+
+
+class AddVehicleIn(BaseModel):
+    car_ids: list[int] = Field(default_factory=list, max_length=500)
+    brand_id: int | None = None  # an existing make, or a new one by name
+    brand_ar: str = Field(default="", max_length=60)
+    brand_en: str = Field(default="", max_length=60)
+    model_ar: str = Field(min_length=1, max_length=60)
+    model_en: str = Field(min_length=1, max_length=60)
+    year_from: int = Field(ge=1970, le=2035)
+    year_to: int = Field(ge=1970, le=2035)
+
+
+@router.post("/vehicles", status_code=201)
+def add_vehicle(body: AddVehicleIn, db: Session = Depends(get_db)):
+    """Adds a make, model and years to the catalog and moves the customers' typed-in cars onto it."""
+    if body.year_to < body.year_from:
+        raise HTTPException(422, "سنة النهاية قبل البداية")
+    b = db.get(VehicleBrand, body.brand_id) if body.brand_id else \
+        db.scalar(select(VehicleBrand).where(VehicleBrand.name_ar == body.brand_ar.strip()))
+    if not b:
+        if len(body.brand_ar.strip()) < 2 or len(body.brand_en.strip()) < 2:
+            raise HTTPException(422, "اكتب اسم الماركة بالعربي والإنجليزي")
+        b = VehicleBrand(name_ar=body.brand_ar.strip(), name_en=body.brand_en.strip(), sort=999)
+        db.add(b)
+        db.flush()
+    m = db.scalar(select(VehicleModel).where(VehicleModel.brand_id == b.id, VehicleModel.name_en == body.model_en.strip()))
+    if not m:
+        m = VehicleModel(brand_id=b.id, name_ar=body.model_ar.strip(), name_en=body.model_en.strip())
+        db.add(m)
+        db.flush()
+    g = VehicleGeneration(model_id=m.id, year_from=body.year_from, year_to=body.year_to)
+    db.add(g)
+    db.flush()
+    moved = 0
+    for cid in body.car_ids:
+        c = db.get(Car, cid)
+        if c and c.model_id is None and body.year_from <= c.year <= body.year_to:
+            c.brand_id, c.model_id, c.generation_id = b.id, m.id, g.id
+            c.custom_make = c.custom_model = ""
+            moved += 1
+    db.commit()
+    return {"brand_id": b.id, "model_id": m.id, "generation_id": g.id, "cars_moved": moved}
+
+
+@router.get("/tow-drivers")
+def tow_drivers(db: Session = Depends(get_db)):
+    return [{"id": d.id, "name": d.name, "phone": d.phone, "active": d.active}
+            for d in db.scalars(select(TowDriver).order_by(TowDriver.id))]
+
+
+class TowDriverIn(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    phone: str = Field(max_length=20)
+
+
+@router.post("/tow-drivers", status_code=201)
+def add_tow_driver(body: TowDriverIn, db: Session = Depends(get_db)):
+    try:
+        phone = normalize_phone(body.phone)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    d = TowDriver(name=body.name.strip(), phone=phone)
+    db.add(d)
+    db.commit()
+    return {"id": d.id}
+
+
+@router.delete("/tow-drivers/{did}")
+def remove_tow_driver(did: int, db: Session = Depends(get_db)):
+    d = db.get(TowDriver, did)
+    if not d:
+        raise HTTPException(404, "غير موجود")
+    d.active = False
+    db.commit()
+    return {"ok": True}
 
 
 @router.get("/objections")

@@ -10,13 +10,13 @@ from ..config import get_settings
 from ..db import get_db
 from ..models import (
     AuthSession, Car, Company, Order, PointsEntry, PushToken, Reward, ServiceDef, SupportMessage, TopupRequest, User,
-    VehicleGeneration, VehicleModel,
+    VehicleBrand, VehicleGeneration, VehicleModel,
     WalletEntry, WithdrawRequest, utcnow,
 )
 from ..security import Principal, require_customer
 from ..services import (
-    annual_spend, car_owner_ok, car_summary, maintenance_summary, next_expiry, no_shows, point_value, points_balance, rates,
-    gift_clawback_due, lock_wallet, mask_contacts, tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts, withdrawable,
+    annual_spend, car_fit, car_owner_ok, car_summary, maintenance_summary, next_expiry, no_shows, point_value, points_balance, rates,
+    lock_wallet, withdrawal_quote, mask_contacts, tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts, withdrawable,
 )
 
 router = APIRouter(prefix="/me", tags=["me"])
@@ -30,9 +30,12 @@ class ProfileIn(BaseModel):
 
 class CarIn(BaseModel):
     plate: str = Field(default="", max_length=20)
-    brand_id: int
-    model_id: int
+    brand_id: int | None = None
+    model_id: int | None = None
     generation_id: int | None = None
+    # "سيارتي مو موجودة": what they type when their make or model isn't in the list
+    custom_make: str = Field(default="", max_length=40)
+    custom_model: str = Field(default="", max_length=40)
     year: int = Field(ge=1970, le=2035)
     cylinders: int = Field(ge=0, le=16)  # 0 = electric
     fuel: Literal["petrol", "diesel", "hybrid", "electric"]
@@ -134,7 +137,7 @@ def my_wallet(p: Principal = Depends(require_customer), db: Session = Depends(ge
             "pending_topups": [{"id": t.id, "amount": t.amount, "method": t.method, "at": t.created_at.isoformat()}
                                for t in pending],
             "note": "رصيدك قسمين: الكاش اللي شحنته تقدر تسحبه، وهدية ترباس تنصرف على الطلبات بس وتنصرف آخر شي. "
-                    "لو سحبت، تنتهي الهدية."}
+                    "لو سحبت، تنشال هدية المبلغ المسحوب بس، وهدية اللي صرفته تبقى لك للطلبات."}
 
 
 class WithdrawIn(BaseModel):
@@ -150,28 +153,28 @@ def withdraw_request(body: WithdrawIn, p: Principal = Depends(require_customer),
     if db.scalar(select(WithdrawRequest).where(WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
                                                WithdrawRequest.status == "pending")):
         raise HTTPException(409, "عندك طلب سحب ينتظر")
-    cash, gift = wallet_parts(db, otype, oid)
-    due = gift_clawback_due(db, otype, oid)
-    can = round(max(0.0, cash - due), 2)
-    if body.amount > can + 1e-9:
-        extra = f"، وانخصم {due} ريال هدية صرفتها قبل ما تصرف الكاش اللي جابها" if due > 0 else ""
-        raise HTTPException(422, f"تقدر تسحب لين {can} ريال (الكاش بس{extra})")
     amount = round(body.amount, 2)
-    w = WithdrawRequest(owner_type=otype, owner_id=oid, amount=amount, clawback=due, gift_forfeited=max(gift, 0))
+    q = withdrawal_quote(db, otype, oid, amount)
+    if not q["ok"]:
+        can = withdrawable(db, otype, oid)
+        raise HTTPException(422, f"تقدر تسحب لين {can} ريال. الهدية ما تنسحب، واللي صرفته من الهدية فوق نصيبك ينخصم من الكاش")
+    w = WithdrawRequest(owner_type=otype, owner_id=oid, amount=amount, clawback=q["clawback"], gift_forfeited=q["forfeit"])
     db.add(w)
+    db.flush()
     # held right away, so it can't be spent while the money is on its way back
-    db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-amount, kind="withdraw", note="سحب قيد المراجعة"))
-    if due > 0:
-        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-due, kind="clawback",
-                           note="هدية صرفتها قبل ما تصرف الكاش اللي جابها"))
-    if gift > 0:
-        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-gift, kind="forfeit", bucket="gift",
-                           note="الهدية تنتهي مع السحب"))
+    db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-amount, kind="withdraw", ref_id=w.id, note="سحب قيد المراجعة"))
+    if q["clawback"] > 0:
+        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-q["clawback"], kind="clawback", ref_id=w.id,
+                           note="هدية صرفتها فوق نصيبك"))
+    if q["forfeit"] > 0:
+        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-q["forfeit"], kind="forfeit", bucket="gift", ref_id=w.id,
+                           note="هدية المبلغ المسحوب"))
     db.commit()
-    return {"id": w.id, "gift_lost": max(gift, 0), "clawback": due,
+    return {"id": w.id, "gift_lost": q["forfeit"], "clawback": q["clawback"], "gift_left": q["gift_after"],
             "how": "بنرجع المبلغ لنفس الحساب اللي حولت منه"
-                   + (f"، وتنتهي هديتك ({gift} ريال)" if gift > 0 else "")
-                   + (f"، وانخصم {due} ريال مقابل هدية صرفتها" if due > 0 else "") + "."}
+                   + (f"، وتنشال هدية المبلغ المسحوب ({q['forfeit']} ريال)" if q["forfeit"] > 0 else "")
+                   + (f"، وانخصم {q['clawback']} ريال مقابل هدية صرفتها فوق نصيبك" if q["clawback"] > 0 else "")
+                   + (f". باقي لك {q['gift_after']} ريال هدية للطلبات" if q["gift_after"] > 0 else "") + "."}
 
 
 class TopupIn(BaseModel):
@@ -208,6 +211,7 @@ def update_me(body: ProfileIn, p: Principal = Depends(require_customer), db: Ses
 
 def _car_out(c: Car, db: Session | None = None) -> dict:
     return {"label": car_summary(db, c) if db else "", "plate": c.plate, "company": bool(c.company_id), "id": c.id, "brand_id": c.brand_id, "model_id": c.model_id, "generation_id": c.generation_id,
+            "listed": bool(c.model_id), "fit": car_fit(db, c) if db else None,
             "year": c.year, "cylinders": c.cylinders, "fuel": c.fuel, "color": c.color, "is_default": c.is_default}
 
 
@@ -219,9 +223,21 @@ def my_cars(p: Principal = Depends(require_customer), db: Session = Depends(get_
 
 @router.post("/cars", status_code=201)
 def add_car(body: CarIn, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
-    m = db.get(VehicleModel, body.model_id)
-    if not m or m.brand_id != body.brand_id:
-        raise HTTPException(422, "الموديل لا يتبع الماركة")
+    if body.model_id is None:  # not in our list: they type it, and it waits for the admin to add it
+        if body.brand_id is not None and not db.get(VehicleBrand, body.brand_id):
+            raise HTTPException(422, "الماركة غير موجودة")
+        if body.brand_id is None and len(body.custom_make.strip()) < 2:
+            raise HTTPException(422, "اكتب ماركة سيارتك")
+        if len(body.custom_model.strip()) < 1:
+            raise HTTPException(422, "اكتب موديل سيارتك")
+        body.generation_id = None
+        body.custom_make = mask_contacts(body.custom_make.strip(), 40) if body.brand_id is None else ""
+        body.custom_model = mask_contacts(body.custom_model.strip(), 40)
+    else:
+        m = db.get(VehicleModel, body.model_id)
+        if not m or m.brand_id != body.brand_id:
+            raise HTTPException(422, "الموديل لا يتبع الماركة")
+        body.custom_make = body.custom_model = ""
     if body.generation_id:
         g = db.get(VehicleGeneration, body.generation_id)
         if not g or g.model_id != body.model_id or not (g.year_from <= body.year <= g.year_to):

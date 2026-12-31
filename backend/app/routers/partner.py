@@ -44,6 +44,7 @@ class ProductIn(BaseModel):
     tire_aspect: int | None = Field(default=None, ge=20, le=95)
     tire_rim: int | None = Field(default=None, ge=10, le=26)
     battery_ah: int | None = Field(default=None, ge=20, le=250)
+    battery_group: str = Field(default="", max_length=20, pattern=r"^[A-Za-z0-9 \-]*$")  # size code: DIN75, H6, 24F
     viscosity: str | None = Field(default=None, max_length=16)
     volume_l: float | None = Field(default=None, gt=0, le=220)
     fits_brand_id: int | None = None

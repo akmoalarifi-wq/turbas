@@ -11,12 +11,13 @@ from .. import push
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
-    CancelRequest, Car, Company, Message, Offer, Order, OrderAddon, OrderPhoto, Partner, PointsEntry, Product, Redemption, Report, Review,
+    Area, CancelRequest, Car, Company, Message, Offer, Order, OrderAddon, OrderPhoto, Partner, PointsEntry, Product, Redemption, Report, Review,
     ServiceDef, User, WarrantyReview, utcnow, Objection, Invoice,
 )
 from ..invoices import invoice_out, issue_invoice
 from ..storage import MAX_BYTES, get_storage, sniff
 from ..security import Principal, current_principal, require_customer, require_partner
+from ..services import TOW_KEYS
 from ..services import (
     LOCK, apply_no_show_rule, award_points_if_due, best_offer_for_car, car_owner_ok, car_summary, company_spend, lock_wallet,
     partner_ratings, undo_order, wallet_charge, mask_contacts, order_rates,
@@ -36,7 +37,9 @@ class OrderIn(BaseModel):
     service_def_id: int | None = None  # with auto_pick: Terbas picks the best-rated workshop for this car
     auto_pick: bool = False
     area_id: int | None = None
-    tow: bool = False  # tow truck takes the car to the workshop and back
+    tow: bool = False  # a tow truck takes the car to the workshop
+    tow_trip: Literal["one_way", "round"] = "one_way"  # and back, if round
+    tow_truck: Literal["regular", "hydraulic"] = "regular"
     tow_address: str = Field(default="", max_length=300)
     product_id: int | None = None
     car_id: int
@@ -150,7 +153,9 @@ def _view(db: Session, o: Order, role: str) -> dict:
     d["objection_until"] = o.objection_until and o.objection_until.isoformat()
     d["can_object"] = role == "customer" and not ob and o.payment_status == "paid" and objection_window_open(o)
     d["money_held"] = o.status == "delivered" and ((ob is not None and ob.status == "open") or objection_window_open(o))
-    d.update(tow=o.tow, tow_fee=o.tow_fee, approval=o.approval, company=bool(o.company_id))
+    d.update(tow=o.tow, tow_trip=o.tow_trip or ("round" if o.tow else ""), tow_truck=o.tow_truck or ("regular" if o.tow else ""),
+             tow_fee=o.tow_fee, approval=o.approval,
+             company=bool(o.company_id))
     if o.tow and (role != "partner" or o.status in ("confirmed", "in_progress", "delivered")):
         d["tow_address"] = o.tow_address
     d["addons"] = [{"id": a.id, "kind": a.kind, "title": a.title, "price": a.price, "reason": a.reason,
@@ -180,8 +185,13 @@ def _view(db: Session, o: Order, role: str) -> dict:
         red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
         d["points_payout_from_terbas"] = red.platform_payout if red else 0
     else:
+        u = db.get(User, o.user_id)
+        car = db.get(Car, o.car_id) if o.car_id else None
+        area = db.get(Area, partner.area_id) if partner.area_id else None
         d.update(user_id=o.user_id, partner_id=o.partner_id, partner_name=partner.legal_name,
-                 commission_rate=o.commission_rate, delivery_address=o.delivery_address)
+                 commission_rate=o.commission_rate, delivery_address=o.delivery_address,
+                 customer_phone=(u.phone if u else "") or "", plate=(car.plate if car else ""),
+                 partner_map_url=partner.map_url or "", partner_area=area.name if area else "")
     return d
 
 
@@ -258,8 +268,9 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
               points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid",
               delivery_address=mask_contacts(body.delivery_address.strip(), 300) if body.delivery_option != "pickup" else "",
               customer_note=mask_contacts(body.note.strip(), 500), company_id=company.id if company else None,
-              tow=body.tow, tow_fee=rates(db)["tow_fee"] if body.tow else 0.0,
-              tow_driver_share=rates(db)["tow_driver_share"] if body.tow else 0.0,
+              tow=body.tow, tow_trip=body.tow_trip if body.tow else "", tow_truck=body.tow_truck if body.tow else "",
+              tow_fee=rates(db)[TOW_KEYS[(body.tow_truck, body.tow_trip)][0]] if body.tow else 0.0,
+              tow_driver_share=rates(db)[TOW_KEYS[(body.tow_truck, body.tow_trip)][1]] if body.tow else 0.0,
               tow_address=mask_contacts(body.tow_address.strip(), 300) if body.tow else "")
     redemption = None
     if body.offer_id:

@@ -109,14 +109,23 @@ class VehicleGeneration(Base):
     model_id: Mapped[int] = mapped_column(ForeignKey("vehicle_models.id"), index=True)
     year_from: Mapped[int] = mapped_column(Integer)
     year_to: Mapped[int] = mapped_column(Integer)
+    # what fits it, each with where it came from; empty means not confirmed, and the app says so instead of guessing
+    battery_group: Mapped[str] = mapped_column(String(20), default="", server_default="")  # e.g. DIN75, H6, 24F
+    battery_ah: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    battery_source: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    tire_sizes: Mapped[str] = mapped_column(String(200), default="", server_default="")  # "215/55R17,235/45R18"
+    tire_source: Mapped[str] = mapped_column(String(300), default="", server_default="")
 
 
 class Car(Base):
     __tablename__ = "cars"
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    brand_id: Mapped[int] = mapped_column(ForeignKey("vehicle_brands.id"))
-    model_id: Mapped[int] = mapped_column(ForeignKey("vehicle_models.id"))
+    # empty when the customer's car isn't in our list yet: they type it, and the admin adds it to the catalog
+    brand_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_brands.id"), nullable=True)
+    model_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_models.id"), nullable=True)
+    custom_make: Mapped[str] = mapped_column(String(40), default="", server_default="")
+    custom_model: Mapped[str] = mapped_column(String(40), default="", server_default="")
     generation_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_generations.id"), nullable=True)
     year: Mapped[int] = mapped_column(Integer)
     cylinders: Mapped[int] = mapped_column(Integer)
@@ -191,6 +200,7 @@ class Product(Base):
     tire_rim: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # batteries
     battery_ah: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    battery_group: Mapped[str] = mapped_column(String(20), default="", server_default="")  # size code, e.g. DIN75
     # oils
     viscosity: Mapped[str | None] = mapped_column(String(16), nullable=True)
     volume_l: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -254,6 +264,8 @@ class Order(Base):
     tow: Mapped[bool] = mapped_column(Boolean, default=False)  # tow truck takes the car to the workshop and back
     tow_fee: Mapped[float] = mapped_column(Float, default=0)
     tow_driver_share: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")  # of tow_fee, the driver's
+    tow_trip: Mapped[str] = mapped_column(String(8), default="", server_default="")  # one_way | round
+    tow_truck: Mapped[str] = mapped_column(String(10), default="", server_default="")  # regular | hydraulic
     genuine: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")  # sold as genuine, backed by an invoice
     tow_address: Mapped[str] = mapped_column(String(300), default="")
     warranty_days: Mapped[int] = mapped_column(Integer, default=0)
@@ -477,11 +489,13 @@ class WalletEntry(Base):
     owner_id: Mapped[int] = mapped_column(Integer, index=True)
     amount: Mapped[float] = mapped_column(Float)  # + top-up / bonus / refund, - spend
     kind: Mapped[str] = mapped_column(String(10))  # topup | bonus | spend | refund | payment | withdraw | forfeit | clawback
-    # cash: what they paid in, can be withdrawn. gift: the top-up bonus from Terbas, only spent on orders, spent last,
-    # and gone if they withdraw.
+    # cash: what they paid in, can be withdrawn. gift: the top-up bonus from Terbas, only spent on orders, spent last;
+    # a withdrawal takes back the gift that came with the withdrawn cash, and the gift of cash already spent stays.
     bucket: Mapped[str] = mapped_column(String(5), default="cash", server_default="cash")
     note: Mapped[str] = mapped_column(String(200), default="")
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
+    # the top-up (topup, bonus) or the withdrawal (withdraw, clawback, forfeit) this entry belongs to
+    ref_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -526,6 +540,16 @@ class PartnerPenalty(Base):
     amount: Mapped[float] = mapped_column(Float)
     reason: Mapped[str] = mapped_column(String(500))
     evidence: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class TowDriver(Base):
+    """The tow driver Terbas works with. The admin sends each job to them by WhatsApp from the order page."""
+    __tablename__ = "tow_drivers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80))
+    phone: Mapped[str] = mapped_column(String(20))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

@@ -152,7 +152,7 @@ def test_tow_is_not_the_workshops_sale(client):
     car = _car(client, cust)
     ws = _ws(client)
     wid = _ws_id(client)
-    assert client.get(f"{V}/home").json()["tow"] == {"fee": 120, "max_km": 25}
+    assert client.get(f"{V}/home").json()["tow"] == {"fee": 120, "round_fee": 240, "hyd_fee": 200, "hyd_round_fee": 400, "max_km": 25}
     before = _statement(client, wid)["balance"]
     o = client.post(f"{V}/orders", headers=cust, json={"offer_id": _priced(client, 100), "car_id": car, "tow": True,
                                                         "tow_address": "حي العريجاء الغربي"}).json()
@@ -226,3 +226,25 @@ def test_fraud_refunds_the_customer_suspends_the_shop_and_adds_the_penalty(clien
     with Session(get_engine()) as db:
         assert db.get(Partner, shop_id).active is False
     assert _stock(pid) >= 1
+
+
+def test_tow_one_way_or_round_trip_and_the_driver_message(client):
+    cust = login(client, "0551400009")
+    car = _car(client, cust)
+    one = client.post(f"{V}/orders", headers=cust, json={"offer_id": _priced(client, 100), "car_id": car, "tow": True,
+                                                          "tow_address": "حي العريجاء الغربي"}).json()
+    rnd = client.post(f"{V}/orders", headers=cust, json={"offer_id": _priced(client, 100), "car_id": car, "tow": True,
+                                                          "tow_trip": "round", "tow_address": "حي العريجاء الغربي"}).json()
+    hyd = client.post(f"{V}/orders", headers=cust, json={"offer_id": _priced(client, 100), "car_id": car, "tow": True,
+                                                          "tow_truck": "hydraulic", "tow_trip": "round",
+                                                          "tow_address": "حي العريجاء الغربي"}).json()
+    assert (one["tow_fee"], one["tow_trip"]) == (120, "one_way") and (rnd["tow_fee"], rnd["tow_trip"]) == (240, "round")
+    assert (hyd["tow_fee"], hyd["tow_truck"]) == (400, "hydraulic")
+    with Session(get_engine()) as db:
+        assert [db.get(Order, x["id"]).tow_driver_share for x in (one, rnd, hyd)] == [100, 200, 300]
+    a = _admin(client)
+    assert client.post(f"{V}/admin/tow-drivers", headers=a, json={"name": "أبو فهد", "phone": "0551112222"}).status_code == 201
+    assert client.get(f"{V}/admin/tow-drivers", headers=a).json()[-1]["phone"].endswith("551112222")
+    seen = client.get(f"{V}/orders/{rnd['id']}", headers=a).json()
+    assert seen["customer_phone"] and seen["tow_address"] and seen["tow_trip"] == "round" and "partner_area" in seen
+    assert client.put(f"{V}/admin/rates/tow_driver_share_round", headers=a, json={"percent": 250}).status_code == 422

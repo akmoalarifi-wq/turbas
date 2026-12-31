@@ -1,9 +1,10 @@
+import re
 """Public browsing: areas, sections, categories, workshop offers, products, vehicles, promotions.
 No partner legal name or phone ever leaves these endpoints."""
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_, select
+from sqlalchemy import false, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
@@ -43,7 +44,8 @@ def home(db: Session = Depends(get_db)):
     )).all()
     r = rates(db)
     return {
-        "tow": {"fee": r["tow_fee"], "max_km": r["tow_max_km"]},
+        "tow": {"fee": r["tow_fee"], "round_fee": r["tow_fee_round"], "hyd_fee": r["tow_fee_hyd"],
+                "hyd_round_fee": r["tow_fee_hyd_round"], "max_km": r["tow_max_km"]},
         "sections": SECTIONS,
         "promotions": [{"id": p.id, "title": p.title, "body": p.body, "offer_id": p.offer_id,
                         "product_id": p.product_id} for p in promos],
@@ -163,8 +165,13 @@ def products(
     tire_width: int | None = None, tire_aspect: int | None = None, tire_rim: int | None = None,
     battery_ah: int | None = None, viscosity: str | None = Query(None, max_length=16),
     car_brand_id: int | None = None, car_model_id: int | None = None, car_generation_id: int | None = None,
+    battery_group: str | None = Query(None, max_length=20), car_battery_ah: int | None = None, tire_sizes: str | None = Query(None, max_length=200),
+    fit_only: bool = False,
     sort: Sort | None = None, limit: int = Query(50, le=100), db: Session = Depends(get_db),
 ):
+    """fit_only is "المناسب لسيارتي" for parts: only what the shop marked as fitting this make or model, never
+    parts with no fit at all. Batteries match the car's size code (or, where the shop gave none, its Ah), tires
+    any of the car's sizes."""
     stmt = (select(Product, Partner).join(Partner, Partner.id == Product.partner_id)
             .where(Product.active.is_(True), Partner.active.is_(True), Product.kind == kind, Product.stock > 0))
     if area_id:
@@ -182,6 +189,24 @@ def products(
                      (Product.fits_generation_id, car_generation_id)):
         if val is not None:
             stmt = stmt.where(or_(col.is_(None), col == val))
+    if fit_only:
+        stmt = stmt.where(or_(Product.fits_brand_id.is_not(None), Product.fits_model_id.is_not(None),
+                              Product.fits_generation_id.is_not(None)))
+    if battery_group:
+        g = battery_group.strip().upper()
+        stmt = stmt.where(or_(func.upper(Product.battery_group) == g,
+                              (Product.battery_group == "") & (Product.battery_ah == car_battery_ah) if car_battery_ah else false()))
+    elif car_battery_ah:
+        stmt = stmt.where(Product.battery_ah == car_battery_ah)
+    if tire_sizes:
+        sizes = []
+        for t in tire_sizes.split(",")[:6]:
+            m = re.fullmatch(r"\s*(\d{3})/(\d{2})Z?R(\d{2})\s*", t.upper())
+            if m:
+                sizes.append((Product.tire_width == int(m[1])) & (Product.tire_aspect == int(m[2])) &
+                             (Product.tire_rim == int(m[3])))
+        if sizes:
+            stmt = stmt.where(or_(*sizes))
     rows = db.execute(stmt.limit(500)).all()
     ratings = partner_ratings(db, list({p.id for _, p in rows}))
     names = area_names(db)
@@ -189,7 +214,7 @@ def products(
         "id": pr.id, "kind": pr.kind, "name": pr.name, "brand": pr.brand, "grade": shown_grade(db, pr),
         "part_number": pr.part_number, "price": pr.price, "warranty_days": pr.warranty_days,
         "tire_size": f"{pr.tire_width}/{pr.tire_aspect}R{pr.tire_rim}" if pr.tire_width else None,
-        "battery_ah": pr.battery_ah, "viscosity": pr.viscosity, "volume_l": pr.volume_l,
+        "battery_ah": pr.battery_ah, "battery_group": pr.battery_group, "viscosity": pr.viscosity, "volume_l": pr.volume_l,
         "in_stock": pr.stock > 0, "provider": public_partner(p, names, ratings),
         "image_url": get_storage().url(pr.image_key) if pr.image_key else None,
     } for pr, p in rows]

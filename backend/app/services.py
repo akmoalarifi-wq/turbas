@@ -99,13 +99,24 @@ RATE_KEYS = {
     "wallet_bonus_company": "هدية شحن الشركات (أقل من الحد أو طرق ثانية)",
     "wallet_bonus_transfer": "هدية الشحن بالتحويل البنكي أو سداد من الحد وفوق",
     "topup_bonus_min": "الحد: أقل مبلغ لهدية التحويل وسداد",
-    "tow_fee": "سعر السطحة على العميل (ذهاب ورجعة)",
-    "tow_driver_share": "منها لسواق السطحة",
+    "tow_fee": "سعر السطحة روحة على العميل",
+    "tow_driver_share": "منها لسواق السطحة (روحة)",
+    "tow_fee_round": "سعر السطحة روحة ورجعة على العميل",
+    "tow_driver_share_round": "منها لسواق السطحة (روحة ورجعة)",
+    "tow_fee_hyd": "سعر السطحة الهيدروليك روحة على العميل",
+    "tow_driver_share_hyd": "منها لسواق السطحة الهيدروليك (روحة)",
+    "tow_fee_hyd_round": "سعر السطحة الهيدروليك روحة ورجعة على العميل",
+    "tow_driver_share_hyd_round": "منها لسواق السطحة الهيدروليك (روحة ورجعة)",
     "tow_max_km": "السعر يغطي لين هالمسافة",
     "fraud_penalty": "غرامة غش القطع الأصلية لكل حالة",
 }
 RATE_MAX = {"wallet_bonus": 3, "wallet_bonus_company": 3, "wallet_bonus_transfer": 3}
-SAR_KEYS = {"topup_bonus_min", "tow_fee", "tow_driver_share", "tow_max_km", "fraud_penalty"}  # stored as is, not as a rate
+TOW_KEYS = {  # (truck, trip): (what the customer pays, the driver's part)
+    ("regular", "one_way"): ("tow_fee", "tow_driver_share"), ("regular", "round"): ("tow_fee_round", "tow_driver_share_round"),
+    ("hydraulic", "one_way"): ("tow_fee_hyd", "tow_driver_share_hyd"),
+    ("hydraulic", "round"): ("tow_fee_hyd_round", "tow_driver_share_hyd_round"),
+}
+SAR_KEYS = {"topup_bonus_min", "tow_max_km", "fraud_penalty"} | {k for pair in TOW_KEYS.values() for k in pair}  # stored as is, not as a rate
 UNITS = {"tow_max_km": "km"}  # the rest of SAR_KEYS are riyals
 
 
@@ -117,6 +128,9 @@ def rates(db: Session) -> dict[str, float]:
            "loyalty_shop": s.loyalty_shop, "wallet_bonus": s.wallet_bonus, "wallet_bonus_company": s.wallet_bonus_company,
            "wallet_bonus_transfer": s.wallet_bonus_transfer,
            "topup_bonus_min": s.topup_bonus_min, "tow_fee": s.tow_fee, "tow_driver_share": s.tow_driver_share,
+           "tow_fee_round": s.tow_fee_round, "tow_driver_share_round": s.tow_driver_share_round,
+           "tow_fee_hyd": s.tow_fee_hyd, "tow_driver_share_hyd": s.tow_driver_share_hyd,
+           "tow_fee_hyd_round": s.tow_fee_hyd_round, "tow_driver_share_hyd_round": s.tow_driver_share_hyd_round,
            "tow_max_km": s.tow_max_km, "fraud_penalty": s.fraud_penalty}
     for r in db.scalars(select(RateSetting)):
         if r.key in out:
@@ -263,9 +277,34 @@ def commission_for(kind: str) -> float:  # kept for old callers; new orders use 
 
 
 def car_summary(db: Session, car: Car) -> str:
-    b = db.get(VehicleBrand, car.brand_id)
-    m = db.get(VehicleModel, car.model_id)
-    return f"{b.name_ar if b else ''} {m.name_ar if m else ''} {car.year} · {car.cylinders} سلندر"
+    b = db.get(VehicleBrand, car.brand_id) if car.brand_id else None
+    m = db.get(VehicleModel, car.model_id) if car.model_id else None
+    make = b.name_ar if b else car.custom_make
+    model = m.name_ar if m else car.custom_model
+    return f"{make} {model} {car.year} · {car.cylinders} سلندر"
+
+
+def car_generation(db: Session, car: Car):
+    """The car's generation: the one picked, or the one its year falls in."""
+    from .models import VehicleGeneration
+    if car.generation_id:
+        return db.get(VehicleGeneration, car.generation_id)
+    if not car.model_id:
+        return None
+    return db.scalar(select(VehicleGeneration).where(VehicleGeneration.model_id == car.model_id,
+                                                     VehicleGeneration.year_from <= car.year,
+                                                     VehicleGeneration.year_to >= car.year).limit(1))
+
+
+def car_fit(db: Session, car: Car) -> dict:
+    """What we know fits this car, with sources. An unlisted car, or one whose sizes we haven't confirmed, gets
+    empty values: the app then says so and doesn't pretend a part fits."""
+    g = car_generation(db, car)
+    sizes = [x for x in (g.tire_sizes.split(",") if g and g.tire_sizes else []) if x]
+    return {"listed": bool(car.model_id), "generation_id": g.id if g else None,
+            "battery_group": g.battery_group if g else "", "battery_ah": g.battery_ah if g else None,
+            "battery_confirmed": bool(g and (g.battery_group or g.battery_ah) and g.battery_source),
+            "tire_sizes": sizes, "tire_confirmed": bool(sizes and g.tire_source)}
 
 
 # ---------- chat ----------
@@ -454,35 +493,141 @@ def lock_wallet(db: Session, owner_type: str, owner_id: int) -> None:
     db.get(Company if owner_type == "company" else User, owner_id, with_for_update=LOCK)
 
 
-def gift_owed(db: Session, owner_type: str, owner_id: int) -> tuple[float, float]:
-    """(gift used beyond what was earned, cash already taken back for it on earlier withdrawals).
+def _take(lots: list, amount: float, lifo: bool) -> list:
+    """Take cash out of the top-up lots, oldest first (spending) or newest first (withdrawing). Returns (lot, amount)."""
+    taken, left = [], amount
+    order = range(len(lots) - 1, -1, -1) if lifo else range(len(lots))
+    for i in order:
+        if left <= 1e-9:
+            break
+        part = min(left, lots[i][0])
+        if part > 0:
+            lots[i][0] -= part
+            taken.append((i, part))
+            left -= part
+    return taken
 
-    The gift is earned as the topped-up cash is spent on orders that weren't cancelled: spend half the cash, earn half
-    the gift. Without this, someone could top up 1000 (+30 gift), book a 1000 order, spend the 30 elsewhere, cancel the
-    1000 order and withdraw it all, keeping 30 for free."""
+
+def _restore(lots: list, used: list, amount: float) -> float:
+    """Put cash back into the lots it came from (the last taken first). Returns what didn't fit."""
+    left = amount
+    while used and left > 1e-9:
+        i, part = used[-1]
+        back = min(part, left)
+        lots[i][0] += back
+        left -= back
+        if back >= part - 1e-9:
+            used.pop()
+        else:
+            used[-1] = (i, part - back)
+    return left
+
+
+def gift_book(db: Session, owner_type: str, owner_id: int, withdraw_now: float = 0.0) -> dict:
+    """Where a wallet's top-up gift stands, worked out from its whole history.
+
+    Each top-up's cash is a lot that carries its gift rate (3% by transfer or SADAD from 500, otherwise 1% or 2%).
+    Orders spend the oldest cash first; a withdrawal takes the newest. A withdrawal of X takes back only the gift that
+    came with X, at its lot's rate; the gift of cash really spent stays, for orders only. So top up 5000 (+150) and
+    withdraw 2000: 60 goes, 90 stays. Spend 2500 and withdraw 2500: 75 goes, 75 stays.
+
+    entitled: the gift that still belongs to them; owed: gift used beyond that (it comes off the cash on a withdrawal);
+    withdraw_now: price a withdrawal of this much as if it happened next."""
     from .models import WalletEntry
-    rows = db.scalars(select(WalletEntry).where(WalletEntry.owner_type == owner_type, WalletEntry.owner_id == owner_id)).all()
-    taken = -sum(e.amount for e in rows if e.kind == "clawback")
-    topped = sum(e.amount for e in rows if e.kind == "topup")
-    granted = sum(e.amount for e in rows if e.kind == "bonus")
-    if topped <= 0 or granted <= 0:
-        return 0.0, round(taken, 2)
-    order_ids = {e.order_id for e in rows if e.order_id}
-    live = set(db.scalars(select(Order.id).where(Order.id.in_(order_ids), Order.status.not_in(("cancelled", "refunded"))))) if order_ids else set()
-    cash_used = -sum(e.amount for e in rows if e.bucket == "cash" and e.kind in ("spend", "refund") and e.order_id in live)
-    gift_used = -sum(e.amount for e in rows if e.bucket == "gift" and e.kind in ("spend", "refund") and e.order_id in live)
-    earned = granted * min(1.0, max(cash_used, 0) / topped)
-    return round(max(0.0, gift_used - earned), 2), round(taken, 2)
+    rows = db.scalars(select(WalletEntry).where(WalletEntry.owner_type == owner_type, WalletEntry.owner_id == owner_id)
+                      .order_by(WalletEntry.id)).all()
+    bonus_of: dict = {}
+    for k, e in enumerate(rows):  # which gift came with which top-up
+        if e.kind == "bonus":
+            key = e.ref_id if e.ref_id is not None else ("row", k - 1)
+            bonus_of[key] = bonus_of.get(key, 0.0) + e.amount
+    lots: list = []  # [cash left, gift rate]
+    used: dict = {}
+    basis: dict = {}  # gift taken back per withdrawal
+    granted = gift_spent = ledger_gift = taken = cash = 0.0
+    for k, e in enumerate(rows):
+        if e.bucket == "gift":
+            ledger_gift += e.amount
+            if e.kind == "bonus":
+                granted += e.amount
+            elif e.kind in ("spend", "refund"):
+                gift_spent -= e.amount
+            continue
+        cash += e.amount
+        if e.kind == "clawback":
+            taken -= e.amount
+        if e.kind == "topup" and e.amount > 0:
+            g = bonus_of.get(e.ref_id if e.ref_id is not None else ("row", k), 0.0)
+            lots.append([e.amount, g / e.amount])
+        elif e.kind == "spend" and e.amount < 0:
+            used.setdefault(("o", e.order_id), []).extend(_take(lots, -e.amount, lifo=False))
+        elif e.kind == "refund" and e.amount > 0 and e.order_id is not None:
+            rest = _restore(lots, used.get(("o", e.order_id), []), e.amount)
+            if rest > 1e-9:
+                lots.append([rest, 0.0])
+        elif e.kind in ("withdraw", "clawback") and e.amount < 0:
+            got = _take(lots, -e.amount, lifo=True)
+            used.setdefault((e.kind, e.ref_id), []).extend(got)
+            if e.kind == "withdraw":
+                basis[e.ref_id] = basis.get(e.ref_id, 0.0) + sum(part * lots[i][1] for i, part in got)
+        elif e.kind in ("withdraw", "clawback") and e.amount > 0 and e.ref_id is not None and (e.kind, e.ref_id) in used:
+            rest = _restore(lots, used[(e.kind, e.ref_id)], e.amount)  # a withdrawal turned down
+            if e.kind == "withdraw":
+                basis[e.ref_id] = 0.0
+            if rest > 1e-9:
+                lots.append([rest, 0.0])
+        elif e.amount > 0:
+            lots.append([e.amount, 0.0])  # cash with no gift on it (an objection refund, a company payment...)
+        elif e.amount < 0:
+            _take(lots, -e.amount, lifo=True)
+    now_basis = sum(part * lots[i][1] for i, part in _take([list(x) for x in lots], withdraw_now, lifo=True)) if withdraw_now else 0.0
+    entitled = granted - sum(basis.values()) - now_basis
+    desired = entitled - gift_spent
+    return {"cash": round(cash, 2), "gift": round(ledger_gift, 2), "entitled": round(entitled, 2),
+            "keep_gift": round(max(desired, 0.0), 2), "owed": round(max(0.0, -desired), 2), "taken": round(taken, 2)}
 
 
-def gift_clawback_due(db: Session, owner_type: str, owner_id: int) -> float:
-    owed, taken = gift_owed(db, owner_type, owner_id)
-    return round(max(0.0, owed - taken), 2)
+def withdrawal_quote(db: Session, owner_type: str, owner_id: int, amount: float) -> dict:
+    """What a withdrawal of this much does: the gift that goes with it, and any gift used beyond what's theirs,
+    which comes off the cash. ok: there's enough cash for both."""
+    b = gift_book(db, owner_type, owner_id, withdraw_now=amount)
+    clawback = round(max(0.0, b["owed"] - b["taken"]), 2)
+    forfeit = round(max(0.0, b["gift"] - b["keep_gift"]), 2)
+    return {"ok": amount + clawback <= b["cash"] + 1e-9, "clawback": clawback, "forfeit": forfeit,
+            "gift_after": round(b["gift"] - forfeit, 2)}
 
 
 def withdrawable(db: Session, owner_type: str, owner_id: int) -> float:
-    cash, _ = wallet_parts(db, owner_type, owner_id)
-    return round(max(0.0, cash - gift_clawback_due(db, owner_type, owner_id)), 2)
+    """The most they can take out now."""
+    cash = gift_book(db, owner_type, owner_id)["cash"]
+    if cash <= 0:
+        return 0.0
+    if withdrawal_quote(db, owner_type, owner_id, cash)["ok"]:
+        return round(cash, 2)
+    lo, hi = 0.0, cash
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if withdrawal_quote(db, owner_type, owner_id, mid)["ok"] else (lo, mid)
+    return math.floor(lo * 100) / 100
+
+
+def settle_gift(db: Session, owner_type: str, owner_id: int) -> None:
+    """After money comes back (a cancelled or refunded order, a withdrawal turned down): a gift a withdrawal already
+    ended stays ended, and cash taken back for gift that is no longer used is returned."""
+    from .models import WalletEntry, WithdrawRequest
+    db.flush()
+    b = gift_book(db, owner_type, owner_id)
+    extra_gift = round(b["gift"] - b["keep_gift"], 2)
+    if extra_gift > 0.005:
+        waiting = db.scalar(select(WithdrawRequest).where(WithdrawRequest.owner_type == owner_type,
+                                                          WithdrawRequest.owner_id == owner_id, WithdrawRequest.status == "pending"))
+        if waiting:  # if that withdrawal is turned down, this gift comes back with the rest
+            waiting.gift_forfeited = round(waiting.gift_forfeited + extra_gift, 2)
+        db.add(WalletEntry(owner_type=owner_type, owner_id=owner_id, amount=-extra_gift, kind="forfeit", bucket="gift",
+                           ref_id=waiting.id if waiting else None, note="هدية مبلغ مسحوب"))
+    over = round(b["taken"] - b["owed"], 2)
+    if over > 0.005:
+        db.add(WalletEntry(owner_type=owner_type, owner_id=owner_id, amount=over, kind="clawback", note="إرجاع خصم الهدية"))
 
 
 def wallet_charge(db: Session, order: Order, amount: float, note: str) -> None:
@@ -514,37 +659,17 @@ def wallet_charge(db: Session, order: Order, amount: float, note: str) -> None:
 
 def wallet_refund(db: Session, order: Order) -> None:
     from .models import WalletEntry
-    from .models import WithdrawRequest
     spent = db.scalars(select(WalletEntry).where(WalletEntry.order_id == order.id)).all()
     if not spent:
         return
     otype, oid = order_wallet(order)
     lock_wallet(db, otype, oid)
     for bucket in ("cash", "gift"):  # each part goes back where it came from: gift to gift, never to cash
-        mine = [e for e in spent if e.bucket == bucket]
-        net = -sum(e.amount for e in mine)
-        if net <= 0:
-            continue
-        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=round(net, 2), kind="refund", bucket=bucket,
-                           order_id=order.id, note="إرجاع طلب ملغي"))
-        # a withdrawal since this order ended the gift, so gift coming back now ends too
-        since = bucket == "gift" and db.scalars(select(WithdrawRequest).where(
-            WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
-            WithdrawRequest.status.in_(("pending", "confirmed")),
-            WithdrawRequest.created_at >= min(e.created_at for e in mine))).all()
-        if since:
-            waiting = since[0] if all(w.status == "pending" for w in since) else None  # one can wait at a time
-            if waiting:  # if that withdrawal is turned down, this gift comes back with the rest
-                waiting.gift_forfeited = round(waiting.gift_forfeited + net, 2)
-            db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-round(net, 2), kind="forfeit", bucket="gift",
-                               order_id=order.id, note="الهدية انتهت مع السحب"))
-    db.flush()
-    # if an earlier withdrawal took back gift that this cancellation now un-spends, give that cash back
-    owed, taken = gift_owed(db, otype, oid)
-    if taken > 0:
-        over = round(taken - owed, 2)
-        if over > 0:
-            db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=over, kind="clawback", note="إرجاع خصم الهدية"))
+        net = -sum(e.amount for e in spent if e.bucket == bucket)
+        if net > 0:
+            db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=round(net, 2), kind="refund", bucket=bucket,
+                               order_id=order.id, note="إرجاع طلب ملغي"))
+    settle_gift(db, otype, oid)
 
 
 def undo_order(db: Session, o: Order) -> None:

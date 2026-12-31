@@ -55,8 +55,15 @@ class Settings(BaseSettings):
     topup_bonus_min: float = 500  # SAR; smaller transfers get the usual rate (each one is matched by hand)
     objection_days_workshop: int = 3  # the customer can object to a job this long after delivery
     objection_days_shop: int = 7  # an unused part: the e-commerce law's 7 days
-    tow_fee: float = 120  # tow truck to the workshop and back, what the customer pays (up to tow_max_km)
+    tow_fee: float = 120  # tow truck one way (to the workshop), what the customer pays (up to tow_max_km)
     tow_driver_share: float = 100  # of that, the tow driver's; the rest is Terbas's
+    tow_fee_round: float = 240  # to the workshop and back
+    tow_driver_share_round: float = 200
+    # hydraulic (flat-bed that tilts) for low or sports cars, wheels that don't roll, accident damage
+    tow_fee_hyd: float = 200
+    tow_driver_share_hyd: float = 150
+    tow_fee_hyd_round: float = 400
+    tow_driver_share_hyd_round: float = 300
     tow_max_km: float = 25  # farther than this, the price is agreed separately
     fraud_penalty: float = 10_000  # per proven case of fake "genuine" parts, on top of refunding the customer
     redemption_platform_share: float = 0.5  # the loyalty fund pays the workshop 50% of a redeemed service's labor
