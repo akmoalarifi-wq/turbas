@@ -11,12 +11,12 @@ from ..db import get_db
 from ..models import (
     AuthSession, Car, Company, Order, PointsEntry, PushToken, Reward, ServiceDef, SupportMessage, TopupRequest, User,
     VehicleBrand, VehicleGeneration, VehicleModel,
-    WalletEntry, WithdrawRequest, utcnow,
+    WalletEntry, utcnow,
 )
 from ..security import Principal, require_customer
 from ..services import (
     annual_spend, car_fit, car_owner_ok, car_summary, maintenance_summary, next_expiry, no_shows, point_value, points_balance, rates,
-    lock_wallet, withdrawal_quote, mask_contacts, tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts, withdrawable,
+    lock_wallet, mask_contacts, tier_for, topup_bonus_rate, wallet_balance, wallet_owner, wallet_parts,
 )
 
 router = APIRouter(prefix="/me", tags=["me"])
@@ -125,66 +125,17 @@ def my_wallet(p: Principal = Depends(require_customer), db: Session = Depends(ge
                                                     TopupRequest.status == "pending"))
     cash, gift = wallet_parts(db, otype, oid)
     r = rates(db)
-    wd = db.scalar(select(WithdrawRequest).where(WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
-                                                WithdrawRequest.status == "pending"))
     return {"balance": round(cash + gift, 2), "cash": cash, "gift": gift, "owner": otype,
-            "withdrawable": withdrawable(db, otype, oid),
+            "topups_on": bool(r["topups_on"]),
             "bonus": {"base": r["wallet_bonus_company"] if otype == "company" else r["wallet_bonus"],
                       "transfer": r["wallet_bonus_transfer"], "min": r["topup_bonus_min"]},
             "entries": [{"amount": e.amount, "kind": e.kind, "bucket": e.bucket, "note": e.note, "order_id": e.order_id,
                          "at": e.created_at.isoformat()} for e in entries],
-            "pending_withdrawal": {"id": wd.id, "amount": wd.amount} if wd else None,
             "pending_topups": [{"id": t.id, "amount": t.amount, "method": t.method, "at": t.created_at.isoformat()}
                                for t in pending],
-            "note": "رصيدك قسمين: الكاش اللي شحنته تقدر تسحبه، وهدية ترباس تنصرف على الطلبات بس وتنصرف آخر شي. "
-                    "لو سحبت، تنشال هدية المبلغ المسحوب بس، وهدية اللي صرفته تبقى لك للطلبات."}
-
-
-class WithdrawIn(BaseModel):
-    amount: float = Field(ge=0.01, le=10_000_000)
-
-
-@router.get("/wallet/withdraw-quote")
-def withdraw_quote(amount: float = Query(gt=0, le=10_000_000), p: Principal = Depends(require_customer),
-                   db: Session = Depends(get_db)):
-    """What a withdrawal of this amount would take off the gift, before they ask for it."""
-    otype, oid = wallet_owner(db, p.id)
-    q = withdrawal_quote(db, otype, oid, round(amount, 2))
-    return {"ok": q["ok"], "gift_lost": q["forfeit"], "clawback": q["clawback"], "gift_left": q["gift_after"],
-            "withdrawable": withdrawable(db, otype, oid)}
-
-
-@router.post("/wallet/withdraw-request", status_code=201)
-def withdraw_request(body: WithdrawIn, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
-    otype, oid = wallet_owner(db, p.id)
-    if otype == "company" and _user(db, p).company_role != "manager":
-        raise HTTPException(403, "السحب من محفظة الشركة لمسؤول الشركة")
-    lock_wallet(db, otype, oid)
-    if db.scalar(select(WithdrawRequest).where(WithdrawRequest.owner_type == otype, WithdrawRequest.owner_id == oid,
-                                               WithdrawRequest.status == "pending")):
-        raise HTTPException(409, "عندك طلب سحب ينتظر")
-    amount = round(body.amount, 2)
-    q = withdrawal_quote(db, otype, oid, amount)
-    if not q["ok"]:
-        can = withdrawable(db, otype, oid)
-        raise HTTPException(422, f"تقدر تسحب لين {can} ريال. الهدية ما تنسحب، واللي صرفته من الهدية فوق نصيبك ينخصم من الكاش")
-    w = WithdrawRequest(owner_type=otype, owner_id=oid, amount=amount, clawback=q["clawback"], gift_forfeited=q["forfeit"])
-    db.add(w)
-    db.flush()
-    # held right away, so it can't be spent while the money is on its way back
-    db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-amount, kind="withdraw", ref_id=w.id, note="سحب قيد المراجعة"))
-    if q["clawback"] > 0:
-        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-q["clawback"], kind="clawback", ref_id=w.id,
-                           note="هدية صرفتها فوق نصيبك"))
-    if q["forfeit"] > 0:
-        db.add(WalletEntry(owner_type=otype, owner_id=oid, amount=-q["forfeit"], kind="forfeit", bucket="gift", ref_id=w.id,
-                           note="هدية المبلغ المسحوب"))
-    db.commit()
-    return {"id": w.id, "gift_lost": q["forfeit"], "clawback": q["clawback"], "gift_left": q["gift_after"],
-            "how": "بنرجع المبلغ لنفس الحساب اللي حولت منه"
-                   + (f"، وتنشال هدية المبلغ المسحوب ({q['forfeit']} ريال)" if q["forfeit"] > 0 else "")
-                   + (f"، وانخصم {q['clawback']} ريال مقابل هدية صرفتها فوق نصيبك" if q["clawback"] > 0 else "")
-                   + (f". باقي لك {q['gift_after']} ريال هدية للطلبات" if q["gift_after"] > 0 else "") + "."}
+            "note": "رصيدك ينصرف على الطلبات عند ورش ومحلات ترباس بس، وما ينسحب ولا يتحول لحساب ثاني. "
+                    "رصيدك قسمين: اللي شحنته، وهدية ترباس اللي تنصرف آخر شي. "
+                    "ولو انلغى طلب دفعته من المحفظة، يرجع مبلغه لمحفظتك."}
 
 
 class TopupIn(BaseModel):
@@ -197,6 +148,8 @@ def topup_request(body: TopupIn, p: Principal = Depends(require_customer), db: S
     otype, oid = wallet_owner(db, p.id)
     if otype == "company" and _user(db, p).company_role != "manager":
         raise HTTPException(403, "شحن محفظة الشركة لمسؤول الشركة")
+    if not rates(db)["topups_on"]:
+        raise HTTPException(409, "شحن المحفظة موقف حالياً")
     if body.method in ("mada", "apple_pay", "stc_pay") and get_settings().payment_provider == "fake":
         raise HTTPException(409, "الشحن بمدى وApple Pay وSTC Pay يتفعّل بعد ربط مزود الدفع")
     if db.scalar(select(func.count()).select_from(TopupRequest).where(
@@ -360,12 +313,12 @@ def delete_account(p: Principal = Depends(require_customer), db: Session = Depen
         raise HTTPException(409, "أنت المسؤول الوحيد بالشركة. عيّن مسؤول ثاني قبل حذف الحساب")
     # their own money never disappears with the account
     lock_wallet(db, "user", p.id)
-    waiting = [db.scalar(select(m.id).where(m.owner_type == "user", m.owner_id == p.id, m.status == "pending").limit(1))
-               for m in (WithdrawRequest, TopupRequest)]
-    if any(waiting):
-        raise HTTPException(409, "عندك شحن أو سحب ما انتهى بالمحفظة. احذف الحساب بعد ما يخلص")
-    if withdrawable(db, "user", p.id) > 0:
-        raise HTTPException(409, f"عندك {withdrawable(db, 'user', p.id)} ريال كاش بمحفظتك. اسحبها أول وبعدها احذف الحساب")
+    if db.scalar(select(TopupRequest.id).where(TopupRequest.owner_type == "user", TopupRequest.owner_id == p.id,
+                                               TopupRequest.status == "pending").limit(1)):
+        raise HTTPException(409, "عندك شحن ما انتهى بالمحفظة. احذف الحساب بعد ما يخلص")
+    cash, _gift = wallet_parts(db, "user", p.id)
+    if cash > 0:  # the wallet can't be cashed out, so closing an account with money in it goes through support
+        raise HTTPException(409, f"عندك {cash} ريال بمحفظتك. اصرفها على طلب، أو كلم الدعم الفني من التطبيق قبل حذف الحساب")
     # what stays for accounting has no address or words of theirs in it
     db.execute(update(Order).where(Order.user_id == p.id).values(delivery_address="", tow_address="", customer_note=""))
     own_cars = select(Car.id).where(Car.user_id == p.id, Car.company_id.is_(None))

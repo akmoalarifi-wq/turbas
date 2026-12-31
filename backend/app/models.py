@@ -274,6 +274,7 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending_confirm", index=True)
     payment_method: Mapped[str] = mapped_column(String(16), default="cash")
     payment_status: Mapped[str] = mapped_column(String(16), default="unpaid")  # unpaid | paid | refund_pending | refunded
+    refund_note: Mapped[str] = mapped_column(String(160), default="", server_default="")  # how a cash refund was paid back
     payment_reference: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     cancel_reason: Mapped[str] = mapped_column(String(200), default="")
     cancelled_by: Mapped[str] = mapped_column(String(10), default="")
@@ -491,8 +492,8 @@ class WalletEntry(Base):
     owner_id: Mapped[int] = mapped_column(Integer, index=True)
     amount: Mapped[float] = mapped_column(Float)  # + top-up / bonus / refund, - spend
     kind: Mapped[str] = mapped_column(String(10))  # topup | bonus | spend | refund | payment | withdraw | forfeit | clawback
-    # cash: what they paid in, can be withdrawn. gift: the top-up bonus from Terbas, only spent on orders, spent last;
-    # a withdrawal takes back the gift that came with the withdrawn cash, and the gift of cash already spent stays.
+    # cash: what they paid in. gift: the top-up bonus from Terbas, spent last. Both are spent only on orders at Terbas
+    # partners: nothing is withdrawn or transferred (withdraw/forfeit/clawback entries are from before Dec 31 2026).
     bucket: Mapped[str] = mapped_column(String(5), default="cash", server_default="cash")
     note: Mapped[str] = mapped_column(String(200), default="")
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
@@ -567,7 +568,7 @@ class PartnerSettlement(Base):
 
 class WithdrawRequest(Base):
     """Taking cash out of a wallet. The admin sends it back to the account it came from, then confirms.
-    Any gift balance disappears when a withdrawal goes through."""
+    Kept for records only: withdrawals were removed from the wallet on Dec 31 2026."""
     __tablename__ = "withdraw_requests"
     id: Mapped[int] = mapped_column(primary_key=True)
     owner_type: Mapped[str] = mapped_column(String(10), index=True)

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.db import get_engine
 from app.models import Order, OtpChallenge, PointsEntry, Product, PushToken, User, WalletEntry, utcnow
 from tests.conftest import back_genuine, TEST_DB, add_part_photos, last_code, login
-from tests.test_fleet import _setup_company, _topup, _wallet, _withdraws
+from tests.test_fleet import _setup_company, _topup, _wallet
 from tests.test_flow import _car
 
 V = "/api/v1"
@@ -326,37 +326,18 @@ def test_same_bank_transfer_typed_differently_confirms_once(client):
     assert _topup(client, admin, b, 1000, "FT٢٦١٢٩٩").status_code in (404, 409)
 
 
-def test_withdrawing_less_than_a_halala_is_refused(client):
-    admin, cust = _admin(client), login(client, "0551300024")
-    _topup(client, admin, cust, 1000, "TINY-1")
-    assert client.post(f"{V}/me/wallet/withdraw-request", headers=cust, json={"amount": 0.001}).status_code == 422
-    assert _wallet(client, cust) == (1000, 30)
-
-
-def test_gift_refunded_during_a_withdrawal_comes_back_if_its_rejected(client):
-    admin, cust = _admin(client), login(client, "0551300025")
-    car = _car(client, cust)
-    _topup(client, admin, cust, 500, "GF-1001")
-    x = _order(client, cust, car, 510)  # 500 cash + 10 gift
-    _topup(client, admin, cust, 500, "GF-1002")
-    client.post(f"{V}/me/wallet/withdraw-request", headers=cust, json={"amount": 500})
-    client.post(f"{V}/orders/{x['id']}/cancel", headers=cust, json={})
-    client.post(f"{V}/admin/withdrawals/{_withdraws(client, admin)[0]['id']}", headers=admin, json={"confirm": False})
-    assert _wallet(client, cust) == (1000, 30)
-
-
-def test_wallet_never_pays_out_more_than_it_should(client):
-    """Random top-ups, orders, cancellations and withdrawals: nobody ever gets out more than they put in plus the gift
-    their real spending earned."""
+def test_wallet_never_gives_more_than_was_put_in_plus_the_gift(client):
+    """Random top-ups, orders and cancellations: what's in the wallet plus what's spent on live orders never passes
+    what was topped up plus its gift, and nothing goes below zero."""
     import random
     rng = random.Random(7)
     admin, ws = _admin(client), _ws(client)
     for person in range(4):
         cust = login(client, f"055130003{person}")
         car = _car(client, cust)
-        put, granted, out, live, prices = 0, 0.0, 0.0, {}, {}
+        put, granted, live, prices = 0, 0.0, {}, {}
         for step in range(22):
-            act = rng.choice(["top", "order", "order", "cancel", "cancel", "deliver", "out", "decide"])
+            act = rng.choice(["top", "order", "order", "cancel", "cancel", "deliver"])
             if act == "top" and put < 4000:
                 amt = rng.choice([300, 500, 1000])
                 assert _topup(client, admin, cust, amt, f"RND-{person}-{step}").status_code == 200
@@ -377,23 +358,9 @@ def test_wallet_never_pays_out_more_than_it_should(client):
                 oid = rng.choice(list(live))
                 client.post(f"{V}/orders/{oid}/confirm", headers=ws)
                 client.post(f"{V}/orders/{oid}/start", headers=ws)
-            elif act == "out":
-                can = client.get(f"{V}/me/wallet", headers=cust).json()["withdrawable"]
-                if can > 0:
-                    amt = round(can * rng.choice([0.3, 1]), 2)
-                    if amt > 0 and client.post(f"{V}/me/wallet/withdraw-request", headers=cust, json={"amount": amt}).status_code == 201:
-                        out += amt
-            elif act == "decide":
-                for w in _withdraws(client, admin):
-                    ok = rng.random() < 0.6
-                    client.post(f"{V}/admin/withdrawals/{w['id']}", headers=admin, json={"confirm": ok})
-                    if not ok:
-                        out -= w["amount"]
             cash, gift = _wallet(client, cust)
             assert cash >= 0 and gift >= 0
-            w = client.get(f"{V}/me/wallet", headers=cust).json()
-            spent = sum(live.values())
-            assert out + spent + w["withdrawable"] <= put + granted * min(1, spent / put if put else 0) + 0.05
+            assert cash <= put + 0.01 and round(cash + gift + sum(live.values()), 2) <= round(put + granted, 2) + 0.01
 
 
 # ---------- points ----------
@@ -643,11 +610,14 @@ def test_deleting_an_account_never_swallows_money_and_clears_traces(client):
     client.post(f"{V}/support", headers=cust, json={"body": "اسمي سعد"})
     client.post(f"{V}/push-token", headers=cust, json={"token": "ExponentPushToken[gone]"})
     _topup(client, admin, cust, 500, "DEL-1")
-    assert client.delete(f"{V}/me", headers=cust).status_code == 409  # 500 SAR of theirs is still here
-    client.post(f"{V}/me/wallet/withdraw-request", headers=cust, json={"amount": 500})
-    assert client.delete(f"{V}/me", headers=cust).status_code == 409  # and now on its way out
-    client.post(f"{V}/admin/withdrawals/{_withdraws(client, admin)[0]['id']}", headers=admin, json={"confirm": True})
-    assert client.delete(f"{V}/me", headers=cust).status_code == 200
+    r = client.delete(f"{V}/me", headers=cust)
+    assert r.status_code == 409 and "الدعم" in r.json()["detail"]  # 500 SAR of theirs is still here, and it can't be cashed out
+    ws = _ws(client)
+    x = client.post(f"{V}/orders", headers=cust, json={"offer_id": _priced(client, 500), "car_id": car, "payment_method": "wallet"}).json()
+    client.post(f"{V}/orders/{x['id']}/confirm", headers=ws)
+    add_part_photos(client, ws, x["id"])
+    assert client.post(f"{V}/orders/{x['id']}/deliver", headers=ws).status_code == 200
+    assert client.delete(f"{V}/me", headers=cust).status_code == 200  # spent, so nothing of theirs is lost
     from app.models import SupportMessage
     with Session(get_engine()) as db:
         row = db.get(Order, o["id"])

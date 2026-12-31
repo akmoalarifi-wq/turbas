@@ -75,7 +75,12 @@ const tabs = {
       ["payouts", "دُفع للورش عن النقاط"], ["balance", "الرصيد"]]));
     view_append(el("p", "كل نقطة يقابلها 0.05 ريال بالصندوق، والنقاط تنتهي بعد سنتين وتبقى قيمتها بالصندوق."));
     view_append(el("h3", "المحافظ"));
-    view_append(table([s.wallets], [["bonus_paid_by_terbas", "هدايا الشحن (من عمولة ترباس)"], ["bonus_forfeited", "هدايا انتهت بالسحب"], ["topups_waiting", "شحن ينتظر"], ["withdrawals_waiting", "سحب ينتظر"]]));
+    view_append(table([s.wallets], [["bonus_paid_by_terbas", "هدايا الشحن (من عمولة ترباس)"], ["topups_waiting", "شحن ينتظر"], ["refunds_waiting", "استرجاع كاش ينتظر"]]));
+    view_append(el("p", s.wallets.topups_on ? "شحن المحفظة: شغال" : "شحن المحفظة: موقف. لا تشغله قبل تسجيل المحفظة عند ساما (شوف ملاحظات الإطلاق)."));
+    view_append(form([], s.wallets.topups_on ? "أوقف الشحن" : "شغّل الشحن", async () => {
+      if (!s.wallets.topups_on && !confirm("تأكدت إن المحفظة مسجلة عند ساما؟")) return;
+      await api("/admin/topups", { method: "PUT", body: { on: !s.wallets.topups_on } }); tabs.stats();
+    }));
   },
   async companies() {
     const rows = await api("/admin/companies");
@@ -109,14 +114,16 @@ const tabs = {
       view_append(form([], "ارفض", async () => { await api(`/admin/topups/${r.id}`, { body: { confirm: false } }); tabs.topups(); }));
     }));
   },
-  async withdrawals() {
-    const rows = await api("/admin/withdrawals");
-    view().append(el("p", "المبلغ محجوز من رصيده من وقت الطلب. رجّعه لنفس الحساب اللي حوّل منه، وبعدها أكد. لو رفضت، يرجع له الرصيد كامل مع الهدية."));
-    view_append(table(rows, [["who", "من"], ["amount", "المبلغ"], ["clawback", "خصم هدية"], ["gift_forfeited", "هدية انتهت"],
-      [(r) => ({ pending: "ينتظر", confirmed: "تم", rejected: "مرفوض" }[r.status]), "الحالة"]], (r) => {
-      if (r.status !== "pending") return;
-      view_append(form([], "أكد السحب", async () => { await api(`/admin/withdrawals/${r.id}`, { body: { confirm: true } }); tabs.withdrawals(); }));
-      view_append(form([], "ارفض", async () => { await api(`/admin/withdrawals/${r.id}`, { body: { confirm: false } }); tabs.withdrawals(); }));
+  async refunds() {
+    const rows = await api("/admin/refunds");
+    view().append(el("p", "طلبات انلغت بعد اعتراض وكان العميل دافعها كاش للورشة أو المحل. رجّع له المبلغ كاش أو بتحويل (ما يرجع للمحفظة)، وبعدها سجّل. الشريك عليه المبلغ بكشف حسابه."));
+    view_append(table(rows, [["order_id", "الطلب"], ["title", "الخدمة"], ["amount", "المبلغ"], ["customer", "العميل"], ["phone", "جواله"],
+      [(r) => (r.paid ? "تم · " + r.note : "ينتظر"), "الحالة"]], (r) => {
+      if (r.paid) return;
+      view_append(form([["how", "كيف رجعته؟ اكتب كاش أو تحويل"], ["ref", "رقم الحوالة (اختياري)"]], "سجّل إنه رجع", async (d) => {
+        await api(`/admin/refunds/${r.order_id}`, { body: { how: (d.how || "").includes("تحويل") ? "transfer" : "cash", ref: d.ref || "" } });
+        tabs.refunds();
+      }));
     }));
   },
   async objections() {

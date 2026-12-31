@@ -102,7 +102,7 @@ def test_refund_of_a_wallet_order_puts_cash_and_gift_back_and_takes_points(clien
     assert line["net"] == 0 and not line["held"]
 
 
-def test_refund_of_a_cash_order_comes_to_the_wallet_and_the_workshop_owes_it(client):
+def test_refund_of_a_cash_order_is_paid_back_outside_the_wallet_and_the_workshop_owes_it(client):
     cust = login(client, "0551400004")
     car = _car(client, cust)
     ws = _ws(client)
@@ -111,7 +111,14 @@ def test_refund_of_a_cash_order_comes_to_the_wallet_and_the_workshop_owes_it(cli
     client.post(f"{V}/orders/{o['id']}/objection", headers=cust, json={"reason": "الشغل خربان"})
     ob = next(x for x in client.get(f"{V}/admin/objections", headers=_admin(client)).json() if x["order_id"] == o["id"])
     client.post(f"{V}/admin/objections/{ob['id']}", headers=_admin(client), json={"decision": "refund"})
-    assert _wallet(client, cust) == (300, 0)  # cash, so they can withdraw it
+    assert _wallet(client, cust) == (0, 0)  # paid in cash, so it goes back in cash or by transfer, not to the wallet
+    a = _admin(client)
+    row = next(x for x in client.get(f"{V}/admin/refunds", headers=a).json() if x["order_id"] == o["id"])
+    assert not row["paid"] and row["amount"] == 300
+    assert client.post(f"{V}/admin/refunds/{o['id']}", headers=a, json={"how": "transfer", "ref": "FT123"}).status_code == 200
+    assert client.post(f"{V}/admin/refunds/{o['id']}", headers=a, json={"how": "cash"}).status_code == 404
+    row = next(x for x in client.get(f"{V}/admin/refunds", headers=a).json() if x["order_id"] == o["id"])
+    assert row["paid"] and "تحويل" in row["note"]
     line = next(x for x in _statement(client, _ws_id(client))["lines"] if x["order_id"] == o["id"])
     assert line["net"] == -300  # the workshop kept the customer's cash
 
@@ -222,7 +229,8 @@ def test_fraud_refunds_the_customer_suspends_the_shop_and_adds_the_penalty(clien
         "order_id": o["id"], "reason": "القطعة تجارية مبيوعة على إنها أصلية", "evidence": "تقرير الوكيل بالفحص"}).json()
     assert st["penalties"] == 10000 and st["held"] == 0 and st["balance"] <= -10000
     assert client.get(f"{V}/orders/{o['id']}", headers=cust).json()["status"] == "refunded"
-    assert _wallet(client, cust) == (300, 0)
+    assert _wallet(client, cust) == (0, 0)  # paid in cash: it's paid back in cash or by transfer
+    assert any(x["order_id"] == o["id"] and not x["paid"] for x in client.get(f"{V}/admin/refunds", headers=_admin(client)).json())
     with Session(get_engine()) as db:
         assert db.get(Partner, shop_id).active is False
     assert _stock(pid) >= 1

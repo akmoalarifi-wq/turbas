@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     tow_fee_hyd_round: float = 400
     tow_driver_share_hyd_round: float = 300
     tow_max_km: float = 25  # farther than this, the price is agreed separately
+    topups_enabled: bool | None = None  # None: on everywhere but production (off there until registered with SAMA)
     fraud_penalty: float = 10_000  # per proven case of fake "genuine" parts, on top of refunding the customer
     redemption_platform_share: float = 0.5  # the loyalty fund pays the workshop 50% of a redeemed service's labor
     loyalty_rate_workshop: float = 0.05  # workshops' share into the shared loyalty fund

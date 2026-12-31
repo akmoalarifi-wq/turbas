@@ -39,11 +39,23 @@ pytest -q
 
 ## Before launch: wallets and SAMA
 
-Prepaid wallets (companies and individuals) hold customers' money. The cash part can be withdrawn, the gift part can
-only be spent on orders. Holding prepaid balances may need a review by SAMA (Saudi Central Bank) before launch, depending on the
-amounts and how top-ups are collected. Get advice before turning wallets on in production. Top-up bonuses are paid
-from Terbas's commission, never from the loyalty fund. SADAD bills need a payment provider that issues them; until then
-top-ups are confirmed by hand in the admin panel after the money arrives.
+The wallet (companies and individuals) can only be spent on orders at workshops and shops that have a direct agreement
+with Terbas. Nothing is withdrawn as cash or sent to another account (decided Dec 31 2026). A refund goes back the way
+the order was paid: wallet to wallet (cash part to cash, gift to gift), card to card through the payment company,
+points to points, and cash paid at the workshop back in cash or by bank transfer, which the admin records under
+"استرجاع كاش" (the partner owes it to Terbas). Someone closing their account with money in the wallet is sent to
+support; ask the lawyer how to handle that case.
+
+Why: under SAMA's Implementing Regulations for the Law of Payments and Payment Services (Articles 1, 7 and 49, as read
+on Dec 31 2026), a balance that can't be redeemed in cash or transferred, and is spent only within a limited network of
+partners with direct agreements, may count as a limited-network service. That needs registering with SAMA before it is
+switched on, rather than an e-money licence. SAMA must be told when the value of transactions passes 5 million SAR in 12
+months or 2 million SAR in one month. A lawyer has to confirm all of this before launch.
+
+Top-ups are switched off in production until then (`topups_on`: off when `TERBAS_ENV=prod` unless
+`TERBAS_TOPUPS_ENABLED=true`). The admin can turn them on or off on the stats tab, and should only turn them on after
+the registration. Top-up bonuses are paid from Terbas's commission, never from the loyalty fund. SADAD bills need a
+payment provider that issues them; until then top-ups are confirmed by hand in the admin panel after the money arrives.
 
 
 ## Rules that keep the money right (review of Dec 25 2026, tests in tests/test_review.py)

@@ -297,81 +297,9 @@ function walletCharge(uid: number, amount: number, orderId: number, note: string
   if (amount - fromGift > 0) walletAdd(t, id, -(amount - fromGift), "spend", note, orderId, "cash");
   if (fromGift > 0) walletAdd(t, id, -fromGift, "spend", note, orderId, "gift");
 }
-db.withdrawals = [];
-// The top-up gift, as the server works it out (services.gift_book): each top-up's cash is a lot with its gift rate;
-// orders spend the oldest cash, a withdrawal takes the newest. A withdrawal of X takes back only the gift of X at its
-// lot's rate; the gift of cash really spent stays, for orders only.
-type Lot = [number, number];
-function takeLots(lots: Lot[], amount: number, lifo: boolean): [number, number][] {
-  const out: [number, number][] = []; let left = amount;
-  const idx = lots.map((_, i) => i); if (lifo) idx.reverse();
-  for (const i of idx) {
-    if (left <= 1e-9) break;
-    const part = Math.min(left, lots[i][0]);
-    if (part > 0) { lots[i][0] -= part; out.push([i, part]); left -= part; }
-  }
-  return out;
-}
-function restoreLots(lots: Lot[], used: [number, number][], amount: number) {
-  let left = amount;
-  while (used.length && left > 1e-9) {
-    const [i, part] = used[used.length - 1], back = Math.min(part, left);
-    lots[i][0] += back; left -= back;
-    if (back >= part - 1e-9) used.pop(); else used[used.length - 1] = [i, part - back];
-  }
-  return left;
-}
-function giftBook(t: string, id: number, withdrawNow = 0) {
-  const rows = db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id);
-  const bonusOf: Record<string, number> = {};
-  rows.forEach((e: Any, k: number) => { if (e.kind === "bonus") { const key = e.ref_id ?? `row${k - 1}`; bonusOf[key] = (bonusOf[key] ?? 0) + e.amount; } });
-  const lots: Lot[] = [], used: Record<string, [number, number][]> = {}, basis: Record<string, number> = {};
-  let granted = 0, giftSpent = 0, ledgerGift = 0, taken = 0, cash = 0;
-  rows.forEach((e: Any, k: number) => {
-    if (e.bucket === "gift") {
-      ledgerGift += e.amount;
-      if (e.kind === "bonus") granted += e.amount; else if (["spend", "refund"].includes(e.kind)) giftSpent -= e.amount;
-      return;
-    }
-    cash += e.amount;
-    if (e.kind === "clawback") taken -= e.amount;
-    if (e.kind === "topup" && e.amount > 0) lots.push([e.amount, (bonusOf[e.ref_id ?? `row${k}`] ?? 0) / e.amount]);
-    else if (e.kind === "spend" && e.amount < 0) (used[`o${e.order_id}`] ??= []).push(...takeLots(lots, -e.amount, false));
-    else if (e.kind === "refund" && e.amount > 0 && e.order_id != null) {
-      const rest = restoreLots(lots, used[`o${e.order_id}`] ?? [], e.amount); if (rest > 1e-9) lots.push([rest, 0]);
-    } else if (["withdraw", "clawback"].includes(e.kind) && e.amount < 0) {
-      const got = takeLots(lots, -e.amount, true);
-      (used[`${e.kind}${e.ref_id}`] ??= []).push(...got);
-      if (e.kind === "withdraw") basis[e.ref_id] = (basis[e.ref_id] ?? 0) + got.reduce((a, [i, part]) => a + part * lots[i][1], 0);
-    } else if (e.amount > 0) lots.push([e.amount, 0]);
-    else if (e.amount < 0) takeLots(lots, -e.amount, true);
-  });
-  const copy = lots.map(([a, r]) => [a, r] as Lot);
-  const nowBasis = withdrawNow ? takeLots(copy, withdrawNow, true).reduce((a, [i, part]) => a + part * copy[i][1], 0) : 0;
-  const entitled = granted - Object.values(basis).reduce((a, b) => a + b, 0) - nowBasis, desired = entitled - giftSpent;
-  return { cash: r2(cash), gift: r2(ledgerGift), keepGift: r2(Math.max(desired, 0)), owed: r2(Math.max(0, -desired)), taken: r2(taken) };
-}
-function withdrawalQuote(t: string, id: number, amount: number) {
-  const b = giftBook(t, id, amount);
-  const clawback = r2(Math.max(0, b.owed - b.taken)), forfeit = r2(Math.max(0, b.gift - b.keepGift));
-  return { ok: amount + clawback <= b.cash + 1e-9, clawback, forfeit, giftAfter: r2(b.gift - forfeit) };
-}
-function withdrawable(t: string, id: number) {
-  const cash = giftBook(t, id).cash;
-  if (cash <= 0) return 0;
-  if (withdrawalQuote(t, id, cash).ok) return r2(cash);
-  let lo = 0, hi = cash;
-  for (let n = 0; n < 40; n++) { const mid = (lo + hi) / 2; if (withdrawalQuote(t, id, mid).ok) lo = mid; else hi = mid; }
-  return Math.floor(lo * 100) / 100;
-}
-function settleGift(t: string, id: number) {
-  const b = giftBook(t, id), extra = r2(b.gift - b.keepGift);
-  if (extra > 0.005) walletAdd(t, id, -extra, "forfeit", "هدية مبلغ مسحوب", null, "gift");
-  const over = r2(b.taken - b.owed);
-  if (over > 0.005) walletAdd(t, id, over, "clawback", "إرجاع خصم الهدية");
-}
+// the wallet is spent only on orders at Terbas partners: nothing is withdrawn or transferred
 function walletRefund(o: Any) {
-  let owner: [string, number] | null = null;
+  let owner: [string, number] | null = null; void owner;
   for (const b of ["cash", "gift"]) {
     const spent = db.wallet.filter((e: Any) => e.order_id === o.id && e.bucket === b);
     const net = -spent.reduce((a: number, e: Any) => a + e.amount, 0);
@@ -379,7 +307,6 @@ function walletRefund(o: Any) {
     owner = [spent[0].owner_type, spent[0].owner_id];
     walletAdd(owner[0], owner[1], net, "refund", "إرجاع طلب ملغي", o.id, b); // gift back to gift, never to cash
   }
-  if (owner) settleGift(owner[0], owner[1]);
 }
 const companySpend = (cid: number, since: Date) => r2(db.orders.filter((o: Any) => o.company_id === cid && o.status !== "cancelled"
   && !["pending", "rejected"].includes(o.approval) && Date.parse(o.created_at) >= since.getTime()).reduce((a: number, o: Any) => a + o.total, 0));
@@ -696,32 +623,13 @@ on("GET", "/me/maintenance", () => maintenance(myCars(needCustomer())));
 on("GET", "/me/wallet", () => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
   const { cash, gift } = walletParts(t, id);
-  return { balance: r2(cash + gift), cash, gift, owner: t, pending_withdrawal: null, withdrawable: withdrawable(t, id),
+  return { balance: r2(cash + gift), cash, gift, owner: t, topups_on: true,
     bonus: { base: t === "company" ? S.wallet_bonus_company : S.wallet_bonus, transfer: S.wallet_bonus_transfer, min: S.topup_bonus_min },
     entries: db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reverse().slice(0, 100)
       .map((e: Any) => ({ amount: e.amount, kind: e.kind, bucket: e.bucket, note: e.note, order_id: e.order_id, at: e.created_at })),
     pending_topups: db.topups.filter((x: Any) => x.owner_type === t && x.owner_id === id && x.status === "pending")
       .map((x: Any) => ({ id: x.id, amount: x.amount, method: x.method, at: x.created_at })),
-    note: "رصيدك قسمين: الكاش اللي شحنته تقدر تسحبه، وهدية ترباس تنصرف على الطلبات بس وتنصرف آخر شي. لو سحبت، تنشال هدية المبلغ المسحوب بس، وهدية اللي صرفته تبقى لك للطلبات." };
-});
-on("GET", "/me/wallet/withdraw-quote", ({ q }) => {
-  const uid = needCustomer(), [t, id] = walletOwner(uid), r = withdrawalQuote(t, id, Number(q.amount));
-  return { ok: r.ok, gift_lost: r.forfeit, clawback: r.clawback, gift_left: r.giftAfter, withdrawable: withdrawable(t, id) };
-});
-on("POST", "/me/wallet/withdraw-request", ({ b }) => {
-  const uid = needCustomer(), [t, id] = walletOwner(uid);
-  if (t === "company" && userOf(uid).company_role !== "manager") fail(403, "السحب من محفظة الشركة لمسؤول الشركة");
-  const amount = r2(Number(b.amount)), q = withdrawalQuote(t, id, amount);
-  if (!(amount > 0) || !q.ok)
-    fail(422, `تقدر تسحب لين ${withdrawable(t, id)} ريال. الهدية ما تنسحب، واللي صرفته من الهدية فوق نصيبك ينخصم من الكاش`);
-  // in the demo the withdrawal goes through at once; in the real app it's held, the admin sends the money, then confirms
-  db.withdrawals.push({ owner_type: t, owner_id: id, amount, created_at: now() });
-  const ref = db.withdrawals.length;
-  db.wallet.push({ id: newId("wallet"), owner_type: t, owner_id: id, amount: -amount, kind: "withdraw", note: "سحب", order_id: null, bucket: "cash", ref_id: ref, created_at: now() });
-  if (q.clawback > 0) db.wallet.push({ id: newId("wallet"), owner_type: t, owner_id: id, amount: -q.clawback, kind: "clawback", note: "هدية صرفتها فوق نصيبك", order_id: null, bucket: "cash", ref_id: ref, created_at: now() });
-  if (q.forfeit > 0) walletAdd(t, id, -q.forfeit, "forfeit", "هدية المبلغ المسحوب", null, "gift");
-  return { id: ref, gift_lost: q.forfeit, clawback: q.clawback, gift_left: q.giftAfter,
-    how: `بالتجربة انسحب المبلغ مباشرة${q.forfeit > 0 ? `، وانشالت هدية المبلغ المسحوب (${q.forfeit} ريال)` : ""}${q.clawback > 0 ? `، وانخصم ${q.clawback} ريال مقابل هدية صرفتها فوق نصيبك` : ""}${q.giftAfter > 0 ? `. باقي لك ${q.giftAfter} ريال هدية للطلبات` : ""}. بالتطبيق الحقيقي نرجعه لنفس الحساب اللي حولت منه.` };
+    note: "رصيدك ينصرف على الطلبات عند ورش ومحلات ترباس بس، وما ينسحب ولا يتحول لحساب ثاني. رصيدك قسمين: اللي شحنته، وهدية ترباس اللي تنصرف آخر شي. ولو انلغى طلب دفعته من المحفظة، يرجع مبلغه لمحفظتك." };
 });
 on("POST", "/me/wallet/topup-request", ({ b }) => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);

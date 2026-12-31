@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..models import (
     Area, CancelRequest, Company, Message, Order, Partner, Promotion, RateSetting, Report, Reward, ServiceDef, TopupRequest,
-    User, WalletEntry, WarrantyReview, WithdrawRequest, Objection, PartnerSettlement, GenuineInvoice, PartnerPenalty, Product,
+    User, WalletEntry, WarrantyReview, Objection, PartnerSettlement, GenuineInvoice, PartnerPenalty, Product,
     TowDriver, Car, VehicleBrand, VehicleModel, VehicleGeneration, utcnow,
 )
 from ..security import Principal, normalize_phone, require_admin
@@ -21,7 +21,7 @@ from ..storage import get_storage
 from ..services import TOW_KEYS
 from ..services import (
     LOCK, RATE_KEYS, RATE_MAX, SAR_KEYS, UNITS, apply_no_show_rule, company_spend, lock_wallet, loyalty_fund, rates, topup_bonus_rate, undo_order,
-    wallet_balance, partner_statement, refund_order, settle_gift,
+    wallet_balance, partner_statement, refund_order,
 )
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -78,9 +78,8 @@ def stats(db: Session = Depends(get_db)):
         "loyalty_fund": fund,
         "wallets": {"bonus_paid_by_terbas": round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
             WalletEntry.kind == "bonus")) or 0), 2),
-            "bonus_forfeited": -round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
-                WalletEntry.kind == "forfeit")) or 0), 2),
-            "withdrawals_waiting": db.scalar(select(func.count()).select_from(WithdrawRequest).where(WithdrawRequest.status == "pending")),
+            "refunds_waiting": db.scalar(select(func.count()).select_from(Order).where(Order.payment_method == "cash", Order.payment_status == "refund_pending")),
+            "topups_on": bool(rates(db)["topups_on"]),
             "topups_waiting": db.scalar(select(func.count()).select_from(TopupRequest).where(TopupRequest.status == "pending"))},
         "objections_waiting": db.scalar(select(func.count()).select_from(Objection).where(Objection.status == "open")),
         "cancel_requests_waiting": db.scalar(select(func.count()).select_from(CancelRequest).where(CancelRequest.status == "pending")),
@@ -243,39 +242,49 @@ def _owner_name(db: Session, owner_type: str, owner_id: int) -> str:
     return f"عميل: {u.name or 'بدون اسم'} ({u.phone or 'محذوف'})"
 
 
-@router.get("/withdrawals")
-def withdrawals(db: Session = Depends(get_db)):
+class SwitchIn(BaseModel):
+    on: bool
+
+
+@router.put("/topups")
+def topups_switch(body: SwitchIn, db: Session = Depends(get_db)):
+    """Wallet top-ups on or off. Off in production until the wallet is registered with SAMA (see README)."""
+    r = db.get(RateSetting, "topups_on")
+    if r:
+        r.value = 1.0 if body.on else 0.0
+    else:
+        db.add(RateSetting(key="topups_on", value=1.0 if body.on else 0.0))
+    db.commit()
+    return {"on": body.on}
+
+
+@router.get("/refunds")
+def refunds_to_pay(db: Session = Depends(get_db)):
+    """Orders paid in cash at the workshop or shop that were refunded after an objection: Terbas pays the customer
+    back in cash or by bank transfer (never into the wallet), then records it here. The partner owes it to Terbas."""
     out = []
-    for w in db.scalars(select(WithdrawRequest).order_by(WithdrawRequest.id.desc()).limit(200)):
-        out.append({"id": w.id, "who": _owner_name(db, w.owner_type, w.owner_id), "amount": w.amount, "status": w.status,
-                    "clawback": w.clawback, "gift_forfeited": w.gift_forfeited, "at": w.created_at.isoformat()})
+    for o in db.scalars(select(Order).where(Order.payment_method == "cash", Order.payment_status.in_(("refund_pending", "refunded")),
+                                            Order.status == "refunded").order_by(Order.id.desc()).limit(200)):
+        u = db.get(User, o.user_id)
+        out.append({"order_id": o.id, "title": o.title, "amount": o.total, "customer": (u.name if u else "") or "",
+                    "phone": (u.phone if u else "") or "", "paid": o.payment_status == "refunded", "note": o.refund_note})
     return out
 
 
-class WithdrawDecisionIn(BaseModel):
-    confirm: bool
+class RefundPaidIn(BaseModel):
+    how: Literal["cash", "transfer"]
+    ref: str = Field(default="", max_length=100)
 
 
-@router.post("/withdrawals/{wid}")
-def decide_withdrawal(wid: int, body: WithdrawDecisionIn, db: Session = Depends(get_db)):
-    """Confirm after sending the money back to the account it came from. The gift that came with that cash goes."""
-    w = db.get(WithdrawRequest, wid)
-    if w:
-        lock_wallet(db, w.owner_type, w.owner_id)  # an order being cancelled right now may add to what comes back
-        db.refresh(w)
-    if not w or w.status != "pending":
-        raise HTTPException(404, "ما فيه طلب ينتظر")
-    # the money was already held when they asked; rejecting gives it all back, gift included
-    if not body.confirm:
-        for kind, bucket, amount in (("withdraw", "cash", w.amount), ("clawback", "cash", w.clawback),
-                                     ("forfeit", "gift", w.gift_forfeited)):
-            if amount > 0:
-                db.add(WalletEntry(owner_type=w.owner_type, owner_id=w.owner_id, amount=amount, kind=kind, bucket=bucket,
-                                   ref_id=w.id, note="رفض السحب، رجع الرصيد"))
-        settle_gift(db, w.owner_type, w.owner_id)
-    w.status, w.decided_at = ("confirmed" if body.confirm else "rejected"), utcnow()
+@router.post("/refunds/{order_id}")
+def refund_paid(order_id: int, body: RefundPaidIn, db: Session = Depends(get_db)):
+    o = db.get(Order, order_id)
+    if not o or o.payment_method != "cash" or o.payment_status != "refund_pending":
+        raise HTTPException(404, "ما فيه استرجاع ينتظر")
+    o.payment_status = "refunded"
+    o.refund_note = ("كاش" if body.how == "cash" else "تحويل بنكي") + (f" · {body.ref.strip()}" if body.ref.strip() else "")
     db.commit()
-    return {"ok": True, "balance": wallet_balance(db, w.owner_type, w.owner_id)}
+    return {"ok": True}
 
 
 @router.get("/unlisted-cars")
