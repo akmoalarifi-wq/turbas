@@ -16,11 +16,12 @@ router = APIRouter(tags=["payments"])
 
 @router.post("/orders/{order_id}/pay")
 def start_payment(order_id: int, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
-    o = db.get(Order, order_id)
+    o = db.get(Order, order_id, with_for_update=LOCK)
     if not o or o.user_id != p.id:
         raise HTTPException(404, "الطلب غير موجود")
     # wallet and company orders are already paid from the balance
-    if o.payment_method in ("cash", "wallet", "company") or o.payment_status != "unpaid" or o.status == "cancelled" or o.total <= 0:
+    if o.payment_method in ("cash", "wallet", "company") or o.payment_status != "unpaid" or o.status in ("cancelled", "refunded") or \
+            o.total <= 0:
         raise HTTPException(409, "هذا الطلب ما يحتاج دفع إلكتروني")
     co = get_payments().create_checkout(o)
     o.payment_reference = co.reference
@@ -42,7 +43,7 @@ async def payment_webhook(request: Request, db: Session = Depends(get_db)):
         if round(ev.amount, 2) != round(o.total, 2):
             raise HTTPException(409, "amount mismatch")
         # money that lands after the order was cancelled is owed back
-        o.payment_status = "refund_pending" if o.status == "cancelled" else "paid"
+        o.payment_status = "refund_pending" if o.status in ("cancelled", "refunded") else "paid"
         award_points_if_due(db, o)
     elif ev.status == "refunded" and o.payment_status in ("paid", "refund_pending"):
         o.payment_status = "refunded"

@@ -112,7 +112,7 @@ export default function Products() {
         <FlatList data={items} keyExtractor={(p) => String(p.id)} style={{ marginTop: 8 }}
           ListEmptyComponent={<T muted>ما لقينا منتجات بهالفلاتر</T>}
           renderItem={({ item: p }) => (
-            <Card onPress={() => router.push({ pathname: "/order/new", params: { product_id: p.id, title: p.name, price: p.price } })}>
+            <Card onPress={() => router.push({ pathname: "/order/new", params: { product_id: p.id, title: p.name, price: p.price, grade: p.grade } })}>
               <View style={{ flexDirection: "row-reverse", justifyContent: "space-between", alignItems: "center" }}>
                 {!!p.image_url && <Image source={{ uri: mediaUrl(p.image_url)! }} style={{ width: 64, height: 64, borderRadius: 8, marginLeft: 8 }} />}
                 <View style={{ flex: 1 }}><T bold>{p.name}</T></View><T bold>{sar(p.price)}</T>

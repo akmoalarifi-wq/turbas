@@ -15,13 +15,14 @@ from ..models import (
     ServiceDef, User, WarrantyReview, utcnow, Objection, Invoice,
 )
 from ..invoices import invoice_out, issue_invoice
-from ..storage import MAX_BYTES, get_storage, sniff
+from ..storage import MAX_BYTES, get_storage, prepare_image
 from ..security import Principal, current_principal, require_customer, require_partner
 from ..services import TOW_KEYS
 from ..services import (
     LOCK, apply_no_show_rule, award_points_if_due, best_offer_for_car, car_owner_ok, car_summary, company_spend, lock_wallet,
     partner_ratings, undo_order, wallet_charge, mask_contacts, order_rates,
-    points_balance, redemption_points, reward_for, objection_window_open, partner_base, rates,
+    points_balance, redemption_points, reward_for, objection_window_open, partner_base, rates, genuine_left, is_genuine,
+    one_line, order_wallet, plain_name,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -49,6 +50,7 @@ class OrderIn(BaseModel):
     payment_method: Literal["cash", "mada", "apple_pay", "stc_pay", "tamara", "tabby", "wallet", "company"] = "cash"
     use_points: bool = False
     expected_total: float | None = None  # the total the customer saw; if the price changed since, they're asked again
+    expected_grade: str = Field(default="", max_length=30)  # and the grade: someone who saw "أصلي" never gets commercial silently
     appointment_at: datetime | None = None
     delivery_address: str = Field(default="", max_length=300)
     note: str = Field(default="", max_length=500)  # what the customer sees or hears, e.g. "صوت طقطقة من الأمام"
@@ -154,7 +156,7 @@ def _view(db: Session, o: Order, role: str) -> dict:
     d["can_object"] = role == "customer" and not ob and o.payment_status == "paid" and objection_window_open(o)
     d["money_held"] = o.status == "delivered" and ((ob is not None and ob.status == "open") or objection_window_open(o))
     d.update(tow=o.tow, tow_trip=o.tow_trip or ("round" if o.tow else ""), tow_truck=o.tow_truck or ("regular" if o.tow else ""),
-             tow_fee=o.tow_fee, approval=o.approval,
+             tow_fee=o.tow_fee, approval=o.approval, genuine=o.genuine,
              company=bool(o.company_id))
     if o.tow and (role != "partner" or o.status in ("confirmed", "in_progress", "delivered")):
         d["tow_address"] = o.tow_address
@@ -266,12 +268,12 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
               delivery_option=body.delivery_option, payment_method=body.payment_method,
               appointment_at=_utc(body.appointment_at), labor_price=0.0, parts_price=0.0, delivery_fee=0.0,
               points_discount=0.0, warranty_days=0, status="pending_confirm", payment_status="unpaid",
-              delivery_address=mask_contacts(body.delivery_address.strip(), 300) if body.delivery_option != "pickup" else "",
+              delivery_address=mask_contacts(one_line(body.delivery_address), 300) if body.delivery_option != "pickup" else "",
               customer_note=mask_contacts(body.note.strip(), 500), company_id=company.id if company else None,
               tow=body.tow, tow_trip=body.tow_trip if body.tow else "", tow_truck=body.tow_truck if body.tow else "",
               tow_fee=rates(db)[TOW_KEYS[(body.tow_truck, body.tow_trip)][0]] if body.tow else 0.0,
               tow_driver_share=rates(db)[TOW_KEYS[(body.tow_truck, body.tow_trip)][1]] if body.tow else 0.0,
-              tow_address=mask_contacts(body.tow_address.strip(), 300) if body.tow else "")
+              tow_address=mask_contacts(one_line(body.tow_address), 300) if body.tow else "")
     redemption = None
     if body.offer_id:
         picked = db.get(Offer, body.offer_id)
@@ -302,8 +304,14 @@ def create_order(body: OrderIn, bg: BackgroundTasks, p: Principal = Depends(requ
             raise HTTPException(404, "المنتج غير متاح")
         if pr.stock < body.quantity:
             raise HTTPException(409, "الكمية غير متوفرة")
+        left = genuine_left(db, pr)
+        if 0 < left < body.quantity:  # part of the order would be commercial without the customer knowing
+            raise HTTPException(409, f"الباقي أصلي من هالقطعة {left} بس. قلل الكمية")
+        if is_genuine(body.expected_grade) and pr.kind == "parts" and left <= 0:
+            raise HTTPException(409, "خلصت الكمية الأصلية من هالقطعة، والباقي عند المحل تجاري")
         pr.stock -= body.quantity
-        o.partner_id, o.product_id, o.title = partner.id, pr.id, pr.name
+        o.partner_id, o.product_id = partner.id, pr.id
+        o.title = pr.name if left > 0 or pr.kind != "parts" else plain_name(pr.name)
         o.parts_price = round(pr.price * body.quantity, 2)
         o.warranty_days = pr.warranty_days
         o.delivery_fee = {"pickup": 0, "to_workshop": s.delivery_fee_to_workshop,
@@ -379,6 +387,11 @@ class StepIn(BaseModel):
     appointment_at: datetime | None = None
 
 
+def _objection_end(o: Order, start: datetime) -> datetime:
+    s = get_settings()
+    return start + timedelta(days=s.objection_days_shop if o.product_id else s.objection_days_workshop)
+
+
 def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "StepIn | None",
                   bg: BackgroundTasks) -> dict:
     o = _load(db, order_id, p, change=True)
@@ -394,8 +407,9 @@ def _partner_step(db: Session, order_id: int, action: str, p: Principal, body: "
             o.appointment_at = _utc(body.appointment_at)
     if to == "delivered":
         o.delivered_at = utcnow()
-        days = get_settings().objection_days_shop if o.product_id else get_settings().objection_days_workshop
-        o.objection_until = o.delivered_at + timedelta(days=days)
+        # pressed days before the appointment, the customer's days still count from the appointment
+        start = max(o.delivered_at, min(o.appointment_at or o.delivered_at, o.delivered_at + timedelta(days=30)))
+        o.objection_until = _objection_end(o, start)
         if o.payment_method in ("wallet", "company") or o.total <= 0:
             o.payment_status = "paid"  # already taken from the wallet / company account, or covered by points
         award_points_if_due(db, o)
@@ -429,8 +443,11 @@ def cash_received(order_id: int, p: Principal = Depends(current_principal), db: 
     if p.role not in ("partner", "admin"):
         raise HTTPException(403, "غير مصرح")
     o = _load(db, order_id, p, change=True)
-    if o.payment_method != "cash" or o.status == "cancelled":
+    if o.payment_method != "cash" or o.status in ("cancelled", "refunded") or o.payment_status not in ("unpaid", "paid"):
         raise HTTPException(409, "هذا الطلب ما يندفع كاش")
+    if o.payment_status == "unpaid" and o.status == "delivered":
+        # the customer can object only once it's recorded as paid, so recording it late doesn't use up their days
+        o.objection_until = max(o.objection_until or utcnow(), _objection_end(o, utcnow()))
     o.payment_status = "paid"
     award_points_if_due(db, o)
     db.commit()
@@ -447,7 +464,8 @@ def cancel(order_id: int, body: CancelIn, p: Principal = Depends(current_princip
     o = _load(db, order_id, p, change=True)
     if p.role == "partner" and o.status != "pending_confirm":
         raise HTTPException(409, "بعد ما قبلت الطلب ما تقدر تلغيه بنفسك. ارفع طلب إلغاء وفريق ترباس يراجعه")
-    if o.status not in ("pending_confirm", "confirmed"):
+    # the admin can also undo a job left halfway, e.g. by a suspended workshop, or the customer's money would stay stuck
+    if o.status not in ("pending_confirm", "confirmed") and not (p.role == "admin" and o.status == "in_progress"):
         raise HTTPException(409, "ما يمديك تلغي بعد ما بدأ الشغل، كلم الورشة بالمحادثة")
     o.status, o.cancelled_by, o.cancel_reason = "cancelled", p.role, mask_contacts(body.reason.strip(), 200)
     undo_order(db, o)
@@ -556,7 +574,7 @@ async def add_photo(order_id: int, kind: Literal["old_before", "old_after", "new
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "الصورة أكبر من 2 ميجا")
-    ext = sniff(data)
+    data, ext = prepare_image(data)
     if not ext:
         raise HTTPException(415, "الصورة لازم تكون JPG أو PNG أو WEBP")
     st = get_storage()
@@ -703,6 +721,8 @@ def decide_addon(order_id: int, addon_id: int, decision: Literal["accept", "reje
         raise HTTPException(404, "غير موجود")
     if a.status != "pending" or o.status == "cancelled" or o.payment_status != "unpaid":
         raise HTTPException(409, "ما يمديك تغير هالإضافة الحين")
+    if decision == "accept" and o.payment_method in ("wallet", "company"):
+        lock_wallet(db, *order_wallet(o))  # before looking at the budget, so extras accepted together count each other
     if o.company_id and decision == "accept" and db.get(User, p.id).company_role != "manager":
         if _over_limits(db, db.get(Company, o.company_id), o.total + a.price, a.price):
             raise HTTPException(403, "الإضافة تتعدى حد الموافقة أو ميزانية الشهر، يوافق عليها مسؤول الشركة")

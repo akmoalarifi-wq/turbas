@@ -33,12 +33,13 @@ def test_fleet_wallet_approval_and_dashboard(client):
     t = next(x for x in client.get("/api/v1/admin/topups", headers=admin).json() if x["status"] == "pending")
     assert t["method"] == "sadad"
     assert client.post(f"/api/v1/admin/topups/{t['id']}", headers=admin, json={"confirm": True, "amount": 9800, "bank_ref": "TRX-1001"}).json()["balance"] == 9800 + 294
-    client.post(f"/api/v1/admin/companies/{client.get('/api/v1/company', headers=mgr).json()['company']['id']}/payment",
-                headers=admin, json={"amount": 106})  # round the sample balance to 10,200
+    # a prepaid company owes nothing, so recording a "payment" can't add to its wallet
+    assert client.post(f"/api/v1/admin/companies/{client.get('/api/v1/company', headers=mgr).json()['company']['id']}/payment",
+                       headers=admin, json={"amount": 106}).status_code == 409
     # small order from the driver goes straight to the workshop, paid from the wallet
     o = client.post("/api/v1/orders", headers=driver, json={"offer_id": off["id"], "car_id": car}).json()
     assert o["approval"] == "" and o["payment_method"] == "company"
-    assert client.get("/api/v1/me", headers=mgr).json()["wallet"] == 10200 - o["total"]
+    assert client.get("/api/v1/me", headers=mgr).json()["wallet"] == 10094 - o["total"]
     # a tow truck pushes this one over the manager's limit: it waits for approval and the workshop can't see it
     big = client.post("/api/v1/orders", headers=driver, json={"offer_id": off["id"], "car_id": car, "tow": True,
                                                                 "tow_address": "مستودع الشركة، حي السلي"}).json()
@@ -49,7 +50,7 @@ def test_fleet_wallet_approval_and_dashboard(client):
     dash = client.get("/api/v1/company", headers=mgr).json()
     assert [x["order_id"] for x in dash["pending_approvals"]] == [big["id"]]
     assert client.post(f"/api/v1/orders/{big['id']}/approval/reject", headers=mgr).json()["status"] == "cancelled"
-    assert client.get("/api/v1/me", headers=mgr).json()["wallet"] == 10200 - o["total"]  # refunded
+    assert client.get("/api/v1/me", headers=mgr).json()["wallet"] == 10094 - o["total"]  # refunded
     # the workshop finishes the first one: paid without cash, no personal points, costs show on the dashboard
     client.post(f"/api/v1/orders/{o['id']}/confirm", headers=ws)
     add_part_photos(client, ws, o["id"])

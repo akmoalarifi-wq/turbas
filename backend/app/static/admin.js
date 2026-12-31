@@ -48,12 +48,15 @@ function form(fields, submitLabel, onSubmit) {
     inputs[name] = i; box.append(i);
   });
   const err = el("p", null, { class: "err" });
-  box.append(el("button", submitLabel, { onclick: async () => {
+  // off while it's being sent: a second press would record the same payment twice
+  const btn = el("button", submitLabel, { onclick: async () => {
     err.textContent = "";
     const vals = {};
     for (const [k, i] of Object.entries(inputs)) vals[k] = i.value.trim();
-    try { await onSubmit(vals); } catch (e) { err.textContent = e.message; }
-  } }), err);
+    btn.disabled = true;
+    try { await onSubmit(vals); } catch (e) { err.textContent = e.message; } finally { btn.disabled = false; }
+  } });
+  box.append(btn, err);
   return box;
 }
 const view = () => { const v = $("view"); v.replaceChildren(); return v; };
@@ -66,6 +69,7 @@ const tabs = {
     view().append(table([s], [["customers", "عملاء"], ["partners", "شركاء"], ["orders", "طلبات"],
       ["delivered_paid", "مكتملة ومدفوعة"], ["sales", "مبيعات"], ["commission", "عمولة"], ["points_payouts", "مدفوع عن النقاط"],
       ["cancel_requests_waiting", "طلبات إلغاء تنتظر"], ["objections_waiting", "اعتراضات تنتظر"]]));
+    if (s.cash_not_recorded.count) view_append(el("p", `${s.cash_not_recorded.count} طلب كاش تسلّم بمجموع ${s.cash_not_recorded.total} ريال وما سجلت الورشة أو المحل إنها استلمت المبلغ. لين يتسجل ما تنحسب عمولتك. افتح الطلب من تبويب الطلبات وسجله بعد ما تتأكد من العميل.`, { class: "err" }));
     view_append(el("h3", "السطحات"));
     view_append(table([{ ...s.tows, terbas: Math.round((s.tows.collected - s.tows.to_drivers) * 100) / 100 }],
       [["count", "عددها"], ["collected", "انحصل من العملاء"], ["to_drivers", "للسواقين"], ["terbas", "لترباس"]]));
@@ -116,12 +120,12 @@ const tabs = {
   },
   async refunds() {
     const rows = await api("/admin/refunds");
-    view().append(el("p", "طلبات انلغت بعد اعتراض وكان العميل دافعها كاش للورشة أو المحل. رجّع له المبلغ كاش أو بتحويل (ما يرجع للمحفظة)، وبعدها سجّل. الشريك عليه المبلغ بكشف حسابه."));
+    view().append(el("p", "طلبات دفعها العميل كاش للورشة أو المحل، وبعدها انلغت أو انقبل اعتراضه. رجّع له المبلغ كاش أو بتحويل (ما يرجع للمحفظة)، وبعدها سجّل. الشريك عليه المبلغ بكشف حسابه."));
     view_append(table(rows, [["order_id", "الطلب"], ["title", "الخدمة"], ["amount", "المبلغ"], ["customer", "العميل"], ["phone", "جواله"],
       [(r) => (r.paid ? "تم · " + r.note : "ينتظر"), "الحالة"]], (r) => {
       if (r.paid) return;
-      view_append(form([["how", "كيف رجعته؟ اكتب كاش أو تحويل"], ["ref", "رقم الحوالة (اختياري)"]], "سجّل إنه رجع", async (d) => {
-        await api(`/admin/refunds/${r.order_id}`, { body: { how: (d.how || "").includes("تحويل") ? "transfer" : "cash", ref: d.ref || "" } });
+      view_append(form([["how", "كيف رجعته؟", [["cash", "كاش"], ["transfer", "تحويل بنكي"]]], ["ref", "رقم الحوالة (اختياري)"]], "سجّل إنه رجع", async (d) => {
+        await api(`/admin/refunds/${r.order_id}`, { body: { how: d.how, ref: d.ref || "" } });
         tabs.refunds();
       }));
     }));
@@ -149,7 +153,7 @@ const tabs = {
       if (st.penalties) view_append(el("p", `غرامات غش: ${st.penalties} ريال`, { class: "err" }));
       view_append(table(st.lines, [["order_id", "الطلب"], ["title", "الخدمة"], ["total", "المبلغ"], ["tow_fee", "سطحة"],
         [(x) => (x.paid_to === "partner" ? "الشريك (كاش)" : "ترباس"), "استلم الفلوس"], ["commission", "عمولة"], ["loyalty", "ولاء"],
-        ["points_payout", "عن النقاط"], ["net", "الصافي"], [(x) => (x.held ? (x.objection_open ? "اعتراض مفتوح" : "محجوز") : x.status === "refunded" ? "مسترجع" : "مستحق"), "الحالة"]]));
+        ["points_payout", "عن النقاط"], ["net", "الصافي"], [(x) => (x.held ? (x.objection_open ? "اعتراض مفتوح" : "محجوز") : x.status === "refunded" ? "مسترجع" : x.status === "cancelled" ? "ملغي بعد ما دفع" : "مستحق"), "الحالة"]]));
       view_append(form([["direction", "الاتجاه", [["to_partner", "دفعنا للشريك"], ["from_partner", "استلمنا من الشريك"]]],
         ["amount", "المبلغ", "number"], ["note", "ملاحظة (رقم التحويل)"]], "سجّل الدفعة", async (d) => {
         await api(`/admin/partners/${r.partner_id}/settlement`, { body: { direction: d.direction, amount: Number(d.amount), note: d.note } }); tabs.payouts();
@@ -314,6 +318,20 @@ async function openChat(orderId) {
     v.append(el("h4", "صور القطع"), box);
   }
   if (order.tow) v.append(await towBox(order));
+  if (order.payment_method === "cash" && order.payment_status === "unpaid" && order.status === "delivered") {
+    v.append(el("p", `الطلب تسلّم وما سجّل الشريك إنه استلم ${order.total} ريال كاش.`));
+    v.append(form([], "العميل دفع كاش، سجّله", async () => {
+      if (!confirm("تأكدت من العميل إنه دفع؟ بتنحسب العمولة وتطلع الفاتورة.")) return;
+      await api(`/orders/${orderId}/cash-received`, { method: "POST" }); await openChat(orderId);
+    }));
+  }
+  if (["pending_confirm", "confirmed", "in_progress"].includes(order.status)) {
+    v.append(form([["reason", "سبب الإلغاء"]], "ألغِ الطلب ورجّع للعميل فلوسه", async (d) => {
+      if (!d.reason) throw new Error("اكتب السبب");
+      if (!confirm(`تلغي الطلب #${orderId}؟ ما يرجع بعد الإلغاء.`)) return;
+      await api(`/orders/${orderId}/cancel`, { body: d }); await openChat(orderId);
+    }));
+  }
   if (!msgs.length) v.append(el("p", "ما فيه رسائل"));
   msgs.forEach((m) => v.append(el("div", `${m.from === "customer" ? "العميل" : m.from === "partner" ? "الشريك" : "الإدارة"}: ${m.body}`,
     { class: "msg " + m.from })));
@@ -326,12 +344,14 @@ async function towBox(o) {
   box.append(el("h4", `${truck} ${o.tow_trip === "round" ? "روحة ورجعة" : "روحة"} · ${o.tow_fee} ريال`));
   const drivers = (await api("/admin/tow-drivers")).filter((d) => d.active);
   if (!drivers.length) { box.append(el("p", "أضف سواق السطحة من تبويب السطحة أول.")); return box; }
+  // what customers type stays on its own line, so it can't pass for another line of the message
+  const one = (s) => String(s || "").replace(/\s+/g, " ").trim();
   const lines = [
     `السلام عليكم، طلب سطحة من ترباس #${o.id}`,
     `النوع: ${truck}، ${o.tow_trip === "round" ? "روحة ورجعة" : "روحة بس"}`,
-    `مكان السيارة: ${o.tow_address || "-"}`,
+    `مكان السيارة: ${one(o.tow_address) || "-"}`,
     `الورشة: ${o.provider_code || o.partner_name}${o.partner_area ? " · " + o.partner_area : ""}${o.partner_map_url ? "\n" + o.partner_map_url : ""}`,
-    `السيارة: ${o.car}${o.plate ? " · لوحة " + o.plate : ""}`,
+    `السيارة: ${one(o.car)}${o.plate ? " · لوحة " + one(o.plate) : ""}`,
     `جوال العميل: ${(o.customer_phone || "").replace(/^\+966/, "0")}`,
   ];
   const text = lines.join("\n");

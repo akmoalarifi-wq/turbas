@@ -1,5 +1,6 @@
 """Settings, read from environment variables prefixed TERBAS_."""
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -8,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="TERBAS_", env_file=".env", extra="ignore")
 
-    env: str = "dev"  # dev | test | prod
+    env: Literal["dev", "test", "prod"] = "dev"  # anything else doesn't start: a misspelled "production" would skip the checks below
     database_url: str = "sqlite:///./terbas-dev.db"
     secret_key: str = ""
     cors_origins: list[str] = []
@@ -40,6 +41,7 @@ class Settings(BaseSettings):
     review_phone: str = ""
     review_code: str = ""
     session_ttl_days: int = 30
+    admin_session_hours: int = 12  # the panel moves money, so its sign-in is short
 
     # default rates; the admin can change them (rate_settings table). Each order keeps the rates it was made with.
     commission_workshop: float = 0.15

@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..db import get_db
+from ..db import LOCK_SIGN_IN, get_db, one_at_a_time
 from ..models import AuthSession, OtpChallenge, Partner, PushToken, User, utcnow
 from ..security import (
     Principal, client_ip, current_principal, hash_otp, issue_session, new_otp_code, normalize_phone, otp_matches,
@@ -76,6 +76,9 @@ def request_otp(body: OtpRequest, request: Request, bg: BackgroundTasks, db: Ses
     phone = _phone(body.phone)
     ip = client_ip(request)
     hour_ago = utcnow() - timedelta(hours=1)
+    one_at_a_time(db, LOCK_SIGN_IN)  # requests sent together count each other, or the limits (and the SMS bill) mean nothing
+    # nothing older than an hour is looked at again, so people's numbers and addresses aren't kept here
+    db.execute(delete(OtpChallenge).where(OtpChallenge.created_at < utcnow() - timedelta(days=1)))
     by_phone = db.scalar(select(func.count()).select_from(OtpChallenge).where(
         OtpChallenge.phone == phone, OtpChallenge.created_at > hour_ago))
     by_ip = db.scalar(select(func.count()).select_from(OtpChallenge).where(
@@ -119,6 +122,7 @@ def verify_otp(body: OtpVerify, db: Session = Depends(get_db)):
     code = "".join(str(int(d)) for d in body.code)  # phones set to Arabic type ١٢٣
     if _is_review(phone, body.role):
         import hmac as _h
+        one_at_a_time(db, LOCK_SIGN_IN)
         tries = db.scalar(select(func.count()).select_from(OtpChallenge).where(
             OtpChallenge.phone == phone, OtpChallenge.purpose == "review",
             OtpChallenge.created_at > utcnow() - timedelta(hours=1)))

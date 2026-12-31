@@ -1,6 +1,6 @@
 from collections.abc import Iterator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import get_settings
@@ -36,6 +36,16 @@ def get_engine():
     if _engine is None:
         init_engine()
     return _engine
+
+
+def one_at_a_time(db: Session, key: int) -> None:
+    """Until this transaction ends, others asking for the same key wait. For "count, then add" checks that have no row
+    to lock (e.g. how many codes were sent this hour). SQLite already writes one at a time."""
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": key})
+
+
+LOCK_SIGN_IN, LOCK_TOPUPS = 7301, 7302
 
 
 def get_db() -> Iterator[Session]:

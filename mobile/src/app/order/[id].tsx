@@ -15,7 +15,7 @@ type Order = { id: number; title: string; status: string; payment_status: string
   photos: Record<string, string>; photos_required: boolean; has_invoice: boolean;
   objection?: { status: string; reason: string; note: string } | null; objection_until?: string | null; can_object?: boolean; money_held?: boolean;
   tow?: boolean; tow_fee?: number; tow_trip?: string; tow_truck?: string; tow_address?: string; approval?: string; company?: boolean; points_payout_from_terbas?: number; delivery_address?: string;
-  addons: Addon[]; note?: string };
+  addons: Addon[]; note?: string; genuine?: boolean };
 type Addon = { id: number; kind: "labor" | "parts"; title: string; price: number; reason: string; status: string };
 const PHOTO_SLOTS = [["old_before", "القديمة على السيارة"], ["old_after", "القديمة بعد الفك"],
   ["new_before", "الجديدة قبل التركيب"], ["new_after", "الجديدة بعد التركيب"]] as const;
@@ -85,6 +85,7 @@ export default function OrderScreen() {
         <T bold>{o.title}</T>
         <T>{STATUS[o.status] ?? o.status} · {sar(o.total)}{o.points_discount ? " (بالنقاط)" : ""}</T>
         <T muted>{o.car}{isPartner ? ` · العميل ${o.customer_name}` : ` · مقدم الخدمة ${o.provider_code}`}</T>
+        {o.genuine && <T muted>قطعة أصلية بفاتورة وكيل</T>}
         {!!o.note && <T>{isPartner ? "ملاحظة العميل" : "ملاحظتك"}: {o.note}</T>}
         {o.tow && <T>🚚 {o.tow_truck === "hydraulic" ? "سطحة هيدروليك" : "سطحة"} {o.tow_trip === "one_way" ? "روحة" : "روحة ورجعة"}{o.tow_address ? `: ${o.tow_address}` : ""} · {sar(o.tow_fee ?? 0)}</T>}
         {o.company && isPartner && <T muted>طلب شركة، الدفع عن طريق ترباس.</T>}
@@ -124,7 +125,7 @@ export default function OrderScreen() {
           onPress={() => act(() => api(`/orders/${id}/deliver`, { method: "POST" }))} />}
         {isPartner && ["confirmed", "in_progress"].includes(o.status) && missing.length > 0 &&
           <T muted>صوّر القطعة القديمة والجديدة تحت (باقي {missing.length}) عشان تقدر تسلّم.</T>}
-        {isPartner && o.payment_method === "cash" && o.payment_status === "unpaid" && o.status !== "cancelled" &&
+        {isPartner && o.payment_method === "cash" && o.payment_status === "unpaid" && !["cancelled", "refunded"].includes(o.status) &&
           <Button kind="ghost" title="استلمت المبلغ كاش" onPress={() => act(() => api(`/orders/${id}/cash-received`, { method: "POST" }))} />}
         {!!o.delivery_address && <T muted>التوصيل إلى: {o.delivery_address}</T>}
         {!!o.provider_map_url && <Button kind="ghost" title="الموقع على الخريطة" onPress={() => Linking.openURL(o.provider_map_url!)} />}

@@ -11,8 +11,8 @@ from ..models import (
     Category, GenuineInvoice, Offer, Order, Partner, Product, Redemption, ServiceDef, VehicleBrand, VehicleModel, utcnow,
 )
 from ..security import Principal, normalize_phone, require_partner
-from ..services import genuine_left, is_genuine, mask_contacts, partner_base, partner_ratings, partner_statement, rates
-from ..storage import MAX_BYTES, get_storage, sniff
+from ..services import GRADES, genuine_left, is_genuine, mask_contacts, partner_base, partner_ratings, partner_statement, rates
+from ..storage import MAX_BYTES, get_storage, prepare_image
 
 router = APIRouter(prefix="/partner", tags=["partner"])
 
@@ -65,6 +65,10 @@ def _clean(data: dict) -> dict:
             data["part_number"] = ""
         except ValueError:
             pass
+    if "grade" in data:
+        data["grade"] = "أصلي" if is_genuine(data["grade"]) else (data["grade"] or "").strip()
+        if data["grade"] not in GRADES:
+            raise HTTPException(422, "اختر الدرجة: أصلي أو درجة أولى أو تجاري")
     return data
 
 
@@ -167,7 +171,13 @@ def edit_product(product_id: int, body: ProductIn, p: Principal = Depends(requir
                  db: Session = Depends(get_db)):
     x = _own_product(db, p, product_id)
     # only what was sent: a screen that doesn't show "fits which car" must not wipe it
-    for k, v in _clean(body.model_dump(exclude_unset=True)).items():
+    data = _clean(body.model_dump(exclude_unset=True))
+    # a dealer invoice was approved for this part: renaming it would sell something else as genuine on the same invoice
+    if any(k in data and (data[k] or "") != (getattr(x, k) or "") for k in ("kind", "name", "brand", "part_number")) and \
+            db.scalar(select(GenuineInvoice.id).where(GenuineInvoice.product_id == x.id,
+                                                      GenuineInvoice.status.in_(("pending", "approved"))).limit(1)):
+        raise HTTPException(409, "هالقطعة مربوطة بفاتورة وكيل، فما يتغير اسمها ولا رقمها. لو هي قطعة ثانية أضفها كمنتج جديد")
+    for k, v in data.items():
         setattr(x, k, v)
     db.commit()
     return {"ok": True}
@@ -213,7 +223,7 @@ async def upload_image(product_id: int, file: UploadFile, p: Principal = Depends
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "الصورة أكبر من 2 ميجا")
-    ext = sniff(data)
+    data, ext = prepare_image(data)
     if not ext:
         raise HTTPException(415, "الصورة لازم تكون JPG أو PNG أو WEBP")
     st = get_storage()
@@ -278,7 +288,7 @@ async def upload_genuine_invoice(file: UploadFile, product_id: int = Form(...), 
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "الصورة أكبر من 2 ميجا")
-    ext = sniff(data)
+    data, ext = prepare_image(data)
     if not ext:
         raise HTTPException(415, "الصورة لازم تكون JPG أو PNG أو WEBP")
     inv = GenuineInvoice(partner_id=p.id, product_id=x.id, quantity=quantity, supplier_name=mask_contacts(supplier_name.strip(), 120),

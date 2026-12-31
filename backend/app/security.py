@@ -51,11 +51,10 @@ def hash_token(token: str) -> str:
 
 
 def issue_session(db: Session, role: str, subject_id: int) -> str:
+    s = get_settings()
     token = secrets.token_urlsafe(32)
-    db.add(AuthSession(
-        token_hash=hash_token(token), role=role, subject_id=subject_id,
-        expires_at=utcnow() + timedelta(days=get_settings().session_ttl_days),
-    ))
+    lasts = timedelta(hours=s.admin_session_hours) if role == "admin" else timedelta(days=s.session_ttl_days)
+    db.add(AuthSession(token_hash=hash_token(token), role=role, subject_id=subject_id, expires_at=utcnow() + lasts))
     return token
 
 

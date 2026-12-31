@@ -70,6 +70,20 @@ payment provider that issues them; until then top-ups are confirmed by hand in t
   limit depends on it.
 
 
+## Added by the second review (Dec 31 2026, tests in tests/test_security_round2.py)
+
+- Cash the partner took for an order that is then refunded or cancelled is owed to Terbas from that moment, and waits under
+  "استرجاع كاش" until the admin pays the customer. Recording cash never changes an order that was refunded or cancelled.
+- The objection days count from the appointment if the job was marked delivered before it, and again from the moment late
+  cash is recorded.
+- With top-ups off nothing adds to a wallet: no request, no confirmation. A company payment only settles what a monthly
+  company owes.
+- "أصلي" exists only as a grade backed by a dealer invoice: other grades are a fixed list, the word is dropped from the name
+  without an invoice, a part with an invoice can't be renamed, and an order never falls back to commercial silently.
+- Uploaded pictures lose their location and device data (`prepare_image`). Requests over 3 MB are refused (`BodyLimit`).
+- Checks that count rows and then add one take `one_at_a_time` first. Admin sign-ins last 12 hours.
+
+
 ## Before launch: contracts and money rules to check
 
 - **Genuine parts terms and the 10,000 SAR penalty:** a lawyer should word the contract shops sign. A court can reduce a

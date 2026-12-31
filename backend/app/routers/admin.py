@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..db import get_db
+from ..db import LOCK_TOPUPS, get_db, one_at_a_time
 from ..models import (
     Area, CancelRequest, Company, Message, Order, Partner, Promotion, RateSetting, Report, Reward, ServiceDef, TopupRequest,
     User, WalletEntry, WarrantyReview, Objection, PartnerSettlement, GenuineInvoice, PartnerPenalty, Product,
@@ -78,9 +78,13 @@ def stats(db: Session = Depends(get_db)):
         "loyalty_fund": fund,
         "wallets": {"bonus_paid_by_terbas": round(float(db.scalar(select(func.coalesce(func.sum(WalletEntry.amount), 0)).where(
             WalletEntry.kind == "bonus")) or 0), 2),
-            "refunds_waiting": db.scalar(select(func.count()).select_from(Order).where(Order.payment_method == "cash", Order.payment_status == "refund_pending")),
+            "refunds_waiting": db.scalar(select(func.count()).select_from(Order).where(
+                Order.payment_method == "cash", Order.payment_status == "refund_pending", Order.total > 0)),
             "topups_on": bool(rates(db)["topups_on"]),
             "topups_waiting": db.scalar(select(func.count()).select_from(TopupRequest).where(TopupRequest.status == "pending"))},
+        # cash jobs handed over whose cash the partner never recorded: no commission, invoice or objection until someone does
+        "cash_not_recorded": dict(zip(("count", "total"), db.execute(select(func.count(), func.coalesce(func.sum(Order.total), 0)).where(
+            Order.status == "delivered", Order.payment_method == "cash", Order.payment_status == "unpaid", Order.total > 0)).one())),
         "objections_waiting": db.scalar(select(func.count()).select_from(Objection).where(Objection.status == "open")),
         "cancel_requests_waiting": db.scalar(select(func.count()).select_from(CancelRequest).where(CancelRequest.status == "pending")),
     }
@@ -173,9 +177,16 @@ class PaymentIn(BaseModel):
 
 @router.post("/companies/{company_id}/payment")
 def company_payment(company_id: int, body: PaymentIn, db: Session = Depends(get_db)):
-    """A monthly-billing company paid its statement: brings the account back up."""
-    if not db.get(Company, company_id):
+    """A monthly-billing company paid its statement: brings the account back up to zero and no further. Money beyond what
+    they owe would be a top-up, which has its own route (bank reference, and off until the wallet is registered)."""
+    c = db.get(Company, company_id, with_for_update=LOCK)
+    if not c:
         raise HTTPException(404, "غير موجود")
+    owed = -wallet_balance(db, "company", company_id)
+    if c.billing != "monthly" or owed <= 0:
+        raise HTTPException(409, "ما على هالشركة مبلغ تسدده. لو تبي تزيد رصيدها، تطلب شحن من تطبيقها")
+    if round(body.amount, 2) > owed:
+        raise HTTPException(409, f"اللي عليها {owed:g} ريال بس. الزيادة شحن رصيد، وتطلبه من تطبيقها")
     db.add(WalletEntry(owner_type="company", owner_id=company_id, amount=round(body.amount, 2), kind="payment",
                        note=body.note or "سداد كشف شهري"))
     db.commit()
@@ -217,6 +228,9 @@ def decide_topup(topup_id: int, body: TopupDecisionIn, db: Session = Depends(get
     if not t or t.status != "pending":
         raise HTTPException(404, "ما فيه طلب ينتظر")  # a top-up can only be confirmed once
     if body.confirm:
+        if not rates(db)["topups_on"]:
+            raise HTTPException(409, "الشحن موقف. رجّع التحويل لصاحبه وارفض الطلب، أو شغّل الشحن أول")
+        one_at_a_time(db, LOCK_TOPUPS)  # the same bank transfer confirmed in two windows
         ref = _bank_ref(body.bank_ref)
         if len(ref) < 4:
             raise HTTPException(422, "اكتب رقم العملية من كشف حسابك البنكي. لا تأكد من صورة إيصال")
@@ -260,11 +274,11 @@ def topups_switch(body: SwitchIn, db: Session = Depends(get_db)):
 
 @router.get("/refunds")
 def refunds_to_pay(db: Session = Depends(get_db)):
-    """Orders paid in cash at the workshop or shop that were refunded after an objection: Terbas pays the customer
+    """Orders paid in cash at the workshop or shop, then refunded after an objection or cancelled: Terbas pays the customer
     back in cash or by bank transfer (never into the wallet), then records it here. The partner owes it to Terbas."""
     out = []
     for o in db.scalars(select(Order).where(Order.payment_method == "cash", Order.payment_status.in_(("refund_pending", "refunded")),
-                                            Order.status == "refunded").order_by(Order.id.desc()).limit(200)):
+                                            Order.status.in_(("refunded", "cancelled")), Order.total > 0).order_by(Order.id.desc()).limit(200)):
         u = db.get(User, o.user_id)
         out.append({"order_id": o.id, "title": o.title, "amount": o.total, "customer": (u.name if u else "") or "",
                     "phone": (u.phone if u else "") or "", "paid": o.payment_status == "refunded", "note": o.refund_note})
@@ -278,7 +292,7 @@ class RefundPaidIn(BaseModel):
 
 @router.post("/refunds/{order_id}")
 def refund_paid(order_id: int, body: RefundPaidIn, db: Session = Depends(get_db)):
-    o = db.get(Order, order_id)
+    o = db.get(Order, order_id, with_for_update=LOCK)
     if not o or o.payment_method != "cash" or o.payment_status != "refund_pending":
         raise HTTPException(404, "ما فيه استرجاع ينتظر")
     o.payment_status = "refunded"
@@ -457,6 +471,8 @@ def record_fraud(pid: int, body: FraudIn, db: Session = Depends(get_db)):
         o = db.get(Order, body.order_id, populate_existing=True, with_for_update=LOCK)
         if not o or o.partner_id != pid:
             raise HTTPException(404, "الطلب مو لهالمحل")
+        if db.scalar(select(PartnerPenalty.id).where(PartnerPenalty.order_id == o.id).limit(1)):
+            raise HTTPException(409, "هالطلب مسجل عليه غش من قبل، والغرامة وحدة عن كل حالة")
         if o.status == "delivered":
             refund_order(db, o)
             ob = db.scalar(select(Objection).where(Objection.order_id == o.id, Objection.status == "open"))

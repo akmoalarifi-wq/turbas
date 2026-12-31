@@ -221,7 +221,7 @@ function orderView(o: Any, role: string) {
     labor_price: o.labor_price, parts_price: o.parts_price, quantity: o.quantity, delivery_option: o.delivery_option,
     delivery_fee: o.delivery_fee, points_discount: o.points_discount, total: o.total, warranty_days: o.warranty_days,
     car: o.car_summary, appointment_at: o.appointment_at, delivered_at: o.delivered_at, created_at: o.created_at,
-    cancel_reason: o.cancel_reason, note: o.customer_note ?? "", no_show: !!o.no_show,
+    cancel_reason: o.cancel_reason, note: o.customer_note ?? "", no_show: !!o.no_show, genuine: !!o.genuine,
     tow: !!o.tow, tow_fee: o.tow_fee ?? 0, tow_trip: o.tow ? o.tow_trip ?? "round" : "", tow_truck: o.tow ? o.tow_truck ?? "regular" : "", approval: o.approval ?? "none", company: !!o.company_id,
     objection: (() => { const ob = db.objections.find((x: Any) => x.order_id === o.id); return ob ? { status: ob.status, reason: ob.reason, note: ob.note } : null; })(),
     objection_until: o.objection_until ?? null,
@@ -398,6 +398,11 @@ function genuineLeft(x: Any) {
     .reduce((a: number, o: Any) => a + o.quantity, 0);
   return Math.max(0, bought - sold);
 }
+const GENUINE_WORD = /(^|[^\u0600-\u06FFa-z])(?:ال)?(?:[أاإ]ص[ـ]*ل[ـ]*[يى](?:ة|ه)?|genuine|original|oem)(?![\u0600-\u06FFa-z])/gi;
+const plainName = (n: string) => n.replace(GENUINE_WORD, "$1").replace(/\s{2,}/g, " ").trim() || "قطعة";
+const shownName = (x: Any) => (x.kind === "parts" && genuineLeft(x) <= 0 ? plainName(x.name) : x.name);
+const oneLine = (t: Any) => String(t ?? "").replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069]/g, "").replace(/\s+/g, " ").trim();
+const objectionEnd = (o: Any, from: number) => new Date(from + (o.product_id ? S.objection_days_shop : S.objection_days_workshop) * 86400000).toISOString();
 const shownGrade = (x: Any) => (x.kind === "parts" && isGenuineGrade(x.grade) && genuineLeft(x) <= 0 ? "تجاري" : x.grade);
 // the sample parts shop already has its dealer invoices for its genuine parts
 (function sampleGenuine() {
@@ -523,14 +528,14 @@ on("GET", "/products", ({ q }) => {
       && ["tire_width", "tire_aspect", "tire_rim", "battery_ah", "viscosity"].every(eq)
       && fitOk(x, q);
   }).map((x: Any) => ({
-    id: x.id, kind: x.kind, name: x.name, brand: x.brand, grade: shownGrade(x), part_number: x.part_number, price: x.price,
+    id: x.id, kind: x.kind, name: shownName(x), brand: x.brand, grade: shownGrade(x), part_number: x.part_number, price: x.price,
     warranty_days: x.warranty_days, tire_size: x.tire_width ? `${x.tire_width}/${x.tire_aspect}R${x.tire_rim}` : null,
     battery_ah: x.battery_ah, battery_group: x.battery_group ?? "", viscosity: x.viscosity, volume_l: x.volume_l, in_stock: x.stock > 0,
     provider: publicPartner(byId("partners", x.partner_id)), image_url: x.image_url,
   }));
   return sortRows(rows, q.sort).slice(0, 50);
 });
-on("GET", "/products/:id", ({ p }) => { const x = byId("products", Number(p[0])); return x?.active ? { id: x.id, price: x.price, in_stock: x.stock > 0 } : fail(404, "المنتج غير متاح"); });
+on("GET", "/products/:id", ({ p }) => { const x = byId("products", Number(p[0])); return x?.active ? { id: x.id, price: x.price, in_stock: x.stock > 0, name: shownName(x), grade: shownGrade(x) } : fail(404, "المنتج غير متاح"); });
 on("GET", "/reference", () => db.reference);
 on("GET", "/car-groups", () => db.car_groups);
 on("GET", "/vehicles/brands", () => [...db.brands].sort((a: Any, b: Any) => a.sort - b.sort).map(({ id, name_ar, name_en, group }: Any) => ({ id, name_ar, name_en, group })));
@@ -740,11 +745,11 @@ on("POST", "/orders", ({ b }) => {
     payment_method: b.payment_method ?? "cash", appointment_at: b.appointment_at ?? null, labor_price: 0, parts_price: 0, delivery_fee: 0,
     points_discount: 0, warranty_days: 0, status: "pending_confirm", payment_status: "unpaid", delivered_at: null, created_at: now(),
     cancel_reason: "", points_awarded: false, offer_id: null, product_id: null,
-    delivery_address: opt !== "pickup" ? maskContacts(String(b.delivery_address).trim()) : "",
+    delivery_address: opt !== "pickup" ? maskContacts(oneLine(b.delivery_address)) : "",
     customer_note: maskContacts(String(b.note ?? "").trim()).slice(0, 500),
     company_id: user.company_id ?? null, approval: "none", tow: !!b.tow, tow_trip: b.tow ? b.tow_trip ?? "one_way" : "", tow_truck: b.tow ? b.tow_truck ?? "regular" : "",
     tow_fee: b.tow ? (S as Any)[towKey(b.tow_truck ?? "regular", b.tow_trip ?? "one_way")] : 0,
-    tow_address: b.tow ? maskContacts(String(b.tow_address).trim()) : "" };
+    tow_address: b.tow ? maskContacts(oneLine(b.tow_address)) : "" };
   const company = o.company_id ? byId("companies", o.company_id) : null;
   if (company) o.payment_method = "company";
   else if (o.payment_method === "company") fail(422, "طريقة الدفع غير متاحة");
@@ -771,8 +776,11 @@ on("POST", "/orders", ({ b }) => {
     partner = pr && byId("partners", pr.partner_id);
     if (!pr || !pr.active || !partner?.active) fail(404, "المنتج غير متاح");
     if (pr.stock < o.quantity) fail(409, "الكمية غير متوفرة");
+    const left = genuineLeft(pr);
+    if (left > 0 && left < o.quantity) fail(409, `الباقي أصلي من هالقطعة ${left} بس. قلل الكمية`);
+    if (isGenuineGrade(b.expected_grade) && pr.kind === "parts" && left <= 0) fail(409, "خلصت الكمية الأصلية من هالقطعة، والباقي عند المحل تجاري");
     pr.stock -= o.quantity;
-    Object.assign(o, { partner_id: partner.id, product_id: pr.id, title: pr.name, parts_price: Math.round(pr.price * o.quantity * 100) / 100,
+    Object.assign(o, { partner_id: partner.id, product_id: pr.id, title: shownName(pr), parts_price: Math.round(pr.price * o.quantity * 100) / 100,
       warranty_days: pr.warranty_days, delivery_fee: { pickup: 0, to_workshop: S.fee_to_workshop, to_customer: S.fee_to_customer }[opt as "pickup"] });
   }
   if (partner.kind === "workshop") { o.commission_rate = S.commission_workshop; o.loyalty_rate = S.loyalty_workshop; }
@@ -853,13 +861,14 @@ for (const action of Object.keys(steps))
     o.status = to;
     if (action === "confirm") { o.confirmed_at = now(); if (b?.appointment_at) o.appointment_at = b.appointment_at; }
     if (to === "delivered") { o.delivered_at = now();
-      o.objection_until = new Date(Date.now() + (o.product_id ? S.objection_days_shop : S.objection_days_workshop) * 86400000).toISOString(); if (["wallet", "company"].includes(o.payment_method)) o.payment_status = "paid"; awardPoints(o); }
+      o.objection_until = objectionEnd(o, Math.max(Date.now(), Math.min(Date.parse(o.appointment_at ?? "") || 0, Date.now() + 30 * 86400000))); if (["wallet", "company"].includes(o.payment_method)) o.payment_status = "paid"; awardPoints(o); }
     return orderView(o, "partner");
   });
 on("POST", "/orders/:id/cash-received", ({ p }) => {
   needPartner();
   const o = loadOrder(Number(p[0]));
-  if (o.payment_method !== "cash" || o.status === "cancelled") fail(409, "هذا الطلب ما يندفع كاش");
+  if (o.payment_method !== "cash" || !["unpaid", "paid"].includes(o.payment_status) || o.status === "cancelled") fail(409, "هذا الطلب ما يندفع كاش");
+  if (o.payment_status === "unpaid" && o.status === "delivered") o.objection_until = objectionEnd(o, Date.now());
   o.payment_status = "paid";
   awardPoints(o);
   return orderView(o, "partner");
@@ -870,6 +879,7 @@ on("POST", "/orders/:id/cancel", ({ p, b }) => {
   if (!["pending_confirm", "confirmed"].includes(o.status)) fail(409, "ما يمديك تلغي بعد ما بدأ الشغل، كلم الورشة بالمحادثة");
   Object.assign(o, { status: "cancelled", cancel_reason: String(b?.reason ?? "").trim() });
   walletRefund(o);
+  if (o.payment_method === "cash" && o.payment_status === "paid") o.payment_status = "refund_pending";
   if (o.product_id) byId("products", o.product_id).stock += o.quantity;
   const red = db.redemptions.find((r: Any) => r.order_id === o.id);
   if (red) db.points.push({ id: newId("points"), user_id: o.user_id, points: red.points, reason: "إرجاع نقاط طلب ملغي", order_id: o.id, created_at: now() });
@@ -889,6 +899,7 @@ on("POST", "/orders/:id/no-show", ({ p }) => {
   const o = loadOrder(Number(p[0]));
   if (o.status !== "confirmed") fail(409, "عدم الحضور يكون لطلب مقبول وما بدأ شغله");
   Object.assign(o, { status: "cancelled", no_show: true, cancel_reason: "العميل ما حضر", updated_at: now() });
+  if (o.payment_method === "cash" && o.payment_status === "paid") o.payment_status = "refund_pending";
   walletRefund(o);
   const red = db.redemptions.find((r: Any) => r.order_id === o.id);
   if (red) db.points.push({ id: newId("points"), user_id: o.user_id, points: red.points, reason: "إرجاع نقاط طلب ملغي", order_id: o.id, created_at: now() });
@@ -1031,14 +1042,14 @@ on("GET", "/partner/stats", () => {
 function statement(pid: number) {
   const r2 = (n: number) => Math.round(n * 100) / 100;
   let toP = 0, fromP = 0, held = 0;
-  const lines = db.orders.filter((o: Any) => o.partner_id === pid && ["delivered", "refunded"].includes(o.status)
+  const lines = db.orders.filter((o: Any) => o.partner_id === pid && (["delivered", "refunded"].includes(o.status) || (o.status === "cancelled" && o.payment_status === "refund_pending"))
       && !(o.status === "delivered" && o.payment_status !== "paid"))
     .sort((a: Any, b: Any) => String(b.delivered_at).localeCompare(String(a.delivered_at))).map((o: Any) => {
       const base = partnerBase(o), commission = r2(base * o.commission_rate), loyalty = r2(base * (o.loyalty_rate ?? 0));
       const payout = db.redemptions.find((x: Any) => x.order_id === o.id)?.platform_payout ?? 0;
       const cash = o.payment_method === "cash";
       const objOpen = db.objections.some((x: Any) => x.order_id === o.id && x.status === "open");
-      const [to, from] = o.status === "refunded" ? [0, cash ? o.total : 0] : cash ? [payout, r2(commission + loyalty + (o.tow_fee ?? 0))] : [r2(base - commission - loyalty + payout), 0];
+      const [to, from] = ["refunded", "cancelled"].includes(o.status) ? [0, cash ? o.total : 0] : cash ? [payout, r2(commission + loyalty + (o.tow_fee ?? 0))] : [r2(base - commission - loyalty + payout), 0];
       const isHeld = o.status === "delivered" && (objOpen || windowOpen(o));
       if (isHeld) held = r2(held + to - from); else { toP = r2(toP + to); fromP = r2(fromP + from); }
       return { order_id: o.id, title: o.title, total: o.total, tow_fee: o.tow_fee ?? 0, status: o.status, paid_to: cash ? "partner" : "terbas",
@@ -1145,7 +1156,14 @@ on("PATCH", "/partner/products/bulk", ({ b }) => {
   return { updated: rows.length };
 });
 on("GET", "/partner/products/:id", ({ p }) => { const { partner_id, ...rest } = ownProduct(Number(p[0])); return rest; });
-on("PUT", "/partner/products/:id", ({ p, b }) => { Object.assign(ownProduct(Number(p[0])), b); return { ok: true }; });
+on("PUT", "/partner/products/:id", ({ p, b }) => {
+  const x = ownProduct(Number(p[0]));
+  if (["kind", "name", "brand", "part_number"].some((k) => b[k] !== undefined && (b[k] ?? "") !== (x[k] ?? "")) &&
+    db.genuine_invoices.some((i: Any) => i.product_id === x.id && i.status !== "rejected"))
+    fail(409, "هالقطعة مربوطة بفاتورة وكيل، فما يتغير اسمها ولا رقمها. لو هي قطعة ثانية أضفها كمنتج جديد");
+  Object.assign(x, b);
+  return { ok: true };
+});
 on("DELETE", "/partner/products/:id", ({ p }) => { ownProduct(Number(p[0])).active = false; return { ok: true }; });
 on("POST", "/partner/products/:id/duplicate", ({ p }) => {
   const x = ownProduct(Number(p[0]));

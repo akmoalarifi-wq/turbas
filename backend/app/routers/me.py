@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..db import get_db
 from ..models import (
-    AuthSession, Car, Company, Order, PointsEntry, PushToken, Reward, ServiceDef, SupportMessage, TopupRequest, User,
+    AuthSession, Car, Company, Objection, Order, PointsEntry, PushToken, Reward, ServiceDef, SupportMessage, TopupRequest, User,
     VehicleBrand, VehicleGeneration, VehicleModel,
     WalletEntry, utcnow,
 )
@@ -22,6 +22,7 @@ from ..services import (
 router = APIRouter(prefix="/me", tags=["me"])
 
 ACTIVE = ("pending_confirm", "confirmed", "in_progress")
+MAX_CARS, MAX_COMPANY_CARS = 30, 1000
 
 
 class ProfileIn(BaseModel):
@@ -152,6 +153,7 @@ def topup_request(body: TopupIn, p: Principal = Depends(require_customer), db: S
         raise HTTPException(409, "شحن المحفظة موقف حالياً")
     if body.method in ("mada", "apple_pay", "stc_pay") and get_settings().payment_provider == "fake":
         raise HTTPException(409, "الشحن بمدى وApple Pay وSTC Pay يتفعّل بعد ربط مزود الدفع")
+    lock_wallet(db, otype, oid)  # not while the account is being deleted, and never more than 3 waiting
     if db.scalar(select(func.count()).select_from(TopupRequest).where(
             TopupRequest.owner_type == otype, TopupRequest.owner_id == oid, TopupRequest.status == "pending")) >= 3:
         raise HTTPException(429, "عندك طلبات شحن تنتظر")
@@ -206,6 +208,8 @@ def add_car(body: CarIn, p: Principal = Depends(require_customer), db: Session =
         if not g or g.model_id != body.model_id or not (g.year_from <= body.year <= g.year_to):
             raise HTTPException(422, "الجيل لا يطابق الموديل أو السنة")
     u = _user(db, p)
+    if db.scalar(select(func.count()).select_from(_my_cars_q(db, p).subquery())) >= (MAX_COMPANY_CARS if u.company_id else MAX_CARS):
+        raise HTTPException(429, "وصلت الحد الأعلى للسيارات")
     first = db.scalar(_my_cars_q(db, p).limit(1)) is None
     if body.is_default or first:
         for c in db.scalars(_my_cars_q(db, p)):
@@ -306,13 +310,19 @@ def my_rewards(car_id: int, p: Principal = Depends(require_customer), db: Sessio
 @router.delete("")
 def delete_account(p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
     """In-app account deletion (App Store rule + PDPL). Orders stay for accounting, without personal data."""
-    if db.scalar(select(Order.id).where(Order.user_id == p.id, Order.status.in_(ACTIVE))):
-        raise HTTPException(409, "عندك طلب مفتوح، أنهه أو ألغه قبل حذف الحساب")
+    lock_wallet(db, "user", p.id)  # first, so an order or top-up sent at the same moment is seen below
     u = _user(db, p)
+    if u.is_admin:
+        raise HTTPException(409, "هذا رقم أدمن ترباس، وحذفه يقفل عليك لوحة الإدارة")
+    if db.scalar(select(Order.id).where(Order.user_id == p.id, Order.status.in_(ACTIVE)).limit(1)):
+        raise HTTPException(409, "عندك طلب مفتوح، أنهه أو ألغه قبل حذف الحساب")
+    if db.scalar(select(Order.id).where(Order.user_id == p.id, Order.payment_status == "refund_pending", Order.total > 0).limit(1)):
+        raise HTTPException(409, "لك مبلغ بيرجع من ترباس. احذف الحساب بعد ما يوصلك")
+    if db.scalar(select(Objection.id).where(Objection.user_id == p.id, Objection.status == "open").limit(1)):
+        raise HTTPException(409, "عندك اعتراض تراجعه ترباس. احذف الحساب بعد القرار")
     if u.company_id and _sole_manager(db, u):
         raise HTTPException(409, "أنت المسؤول الوحيد بالشركة. عيّن مسؤول ثاني قبل حذف الحساب")
     # their own money never disappears with the account
-    lock_wallet(db, "user", p.id)
     if db.scalar(select(TopupRequest.id).where(TopupRequest.owner_type == "user", TopupRequest.owner_id == p.id,
                                                TopupRequest.status == "pending").limit(1)):
         raise HTTPException(409, "عندك شحن ما انتهى بالمحفظة. احذف الحساب بعد ما يخلص")

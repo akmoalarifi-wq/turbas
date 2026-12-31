@@ -162,6 +162,22 @@ def genuine_left(db: Session, product) -> int:
     return max(0, int(bought) - int(sold))
 
 
+GRADES = ("", "أصلي", "درجة أولى", "تجاري")  # nothing else, so "أصلي وكالة" or "OEM" can't get round the dealer invoice
+_GENUINE_WORD = re.compile(r"(?<!غير )(?<!مو )(?<![\w])(?:ال)?(?:[أاإ]صـ*لـ*[يى](?:ة|ه)?|genuine|original|oem)(?![\w])", re.I)
+
+
+def plain_name(name: str) -> str:
+    """The product's name without "أصلي" in it."""
+    return re.sub(r"\s{2,}", " ", _GENUINE_WORD.sub("", name)).strip(" -·،,") or "قطعة"
+
+
+def shown_name(db: Session, product) -> str:
+    """The word genuine shows in a part's name only while a dealer invoice backs it, like the grade."""
+    if product.kind == "parts" and _GENUINE_WORD.search(product.name) and genuine_left(db, product) <= 0:
+        return plain_name(product.name)
+    return product.name
+
+
 def shown_grade(db: Session, product) -> str:
     """A part listed as genuine shows as commercial until a dealer invoice backs it, and once that quantity is sold."""
     if product.kind == "parts" and is_genuine(product.grade) and genuine_left(db, product) <= 0:
@@ -321,6 +337,12 @@ _PHONE_RE = re.compile(
 _LINK_RE = re.compile(
     r"\S+@\S+\.\S+|(?:https?://|wa\.me|t\.me|www\.)\S*"
     r"|(?<![\w.])[a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*\.(?:com|net|org|sa|me|io|co|app|link|store|shop)\b(?:/\S*)?", re.I)
+
+
+def one_line(text: str) -> str:
+    """An address as one line of plain text, so it can't add lines of its own to the tow driver's message."""
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _latin_digits(text: str) -> str:
@@ -545,7 +567,7 @@ def undo_order(db: Session, o: Order) -> None:
     if o.payment_method in ("wallet", "company"):
         wallet_refund(db, o)
     elif o.payment_status == "paid":
-        o.payment_status = "refund_pending"
+        o.payment_status = "refund_pending" if o.total > 0 else "refunded"
     red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
     if red:
         db.add(PointsEntry(user_id=o.user_id, points=red.points, kind="refund", reason="إرجاع نقاط طلب ملغي", order_id=o.id))
@@ -591,10 +613,8 @@ def refund_order(db: Session, o: Order) -> None:
     if o.payment_method in ("wallet", "company"):
         wallet_refund(db, o)
         o.payment_status = "refunded"
-    elif o.payment_method == "cash" and was_paid and o.total > 0:
-        o.payment_status = "refund_pending"  # Terbas pays it back in cash or by transfer, then the admin records it
-    elif was_paid:
-        o.payment_status = "refund_pending"
+    elif was_paid:  # cash: Terbas pays it back in cash or by transfer, then the admin records it. Free jobs: nothing to pay
+        o.payment_status = "refund_pending" if o.total > 0 else "refunded"
     take_points_back(db, o)
     from .models import Product, Redemption
     red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
@@ -616,8 +636,12 @@ def partner_statement(db: Session, partner_id: int) -> dict:
                            .order_by(PartnerPenalty.id.desc())).all()
     open_obj = set(db.scalars(select(Objection.order_id).where(Objection.partner_id == partner_id, Objection.status == "open")))
     lines, due_to_partner, due_from_partner, held = [], 0.0, 0.0, 0.0
-    for o in db.scalars(select(Order).where(Order.partner_id == partner_id, Order.status.in_(("delivered", "refunded")))
-                        .order_by(Order.delivered_at.desc())):
+    # cash the partner took for an order that was then cancelled is the customer's, so it counts too
+    cancelled_paid = (Order.status == "cancelled") & (Order.payment_method == "cash") & \
+        Order.payment_status.in_(("refund_pending", "refunded")) & (Order.total > 0)
+    for o in db.scalars(select(Order).where(Order.partner_id == partner_id,
+                                            Order.status.in_(("delivered", "refunded")) | cancelled_paid)
+                        .order_by(Order.id.desc())):
         if o.status == "delivered" and o.payment_status != "paid":
             continue  # cash not taken yet
         red = db.scalar(select(Redemption).where(Redemption.order_id == o.id))
@@ -626,8 +650,8 @@ def partner_statement(db: Session, partner_id: int) -> dict:
         loyalty = round(base * o.loyalty_rate, 2)
         payout = red.platform_payout if red else 0.0
         partner_holds_cash = o.payment_method == "cash"
-        if o.status == "refunded":
-            to_p, from_p = 0.0, (round(o.total, 2) if partner_holds_cash and o.payment_status == "refunded" else 0.0)
+        if o.status in ("refunded", "cancelled"):  # owed from the moment it's decided, not once Terbas has paid the customer
+            to_p, from_p = 0.0, (round(o.total, 2) if partner_holds_cash and o.payment_status in ("refund_pending", "refunded") else 0.0)
         elif partner_holds_cash:  # they also hold the tow money, which is Terbas's and the driver's
             to_p, from_p = payout, round(commission + loyalty + o.tow_fee, 2)
         else:

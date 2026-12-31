@@ -32,7 +32,7 @@ export default function Payouts() {
             <Text style={{ color: l.net < 0 ? C.danger : C.ok }}>{l.net > 0 ? "+" : ""}{l.net.toFixed(2)}</Text>
           </View>
           <T muted>
-            {l.status === "refunded" ? "مسترجع للعميل" : l.held ? (l.objection_open ? "اعتراض مفتوح" : `محجوز لين ${localDate(l.release_at!)}`) : "مستحق"}
+            {l.status === "refunded" ? "مسترجع للعميل" : l.status === "cancelled" ? "ملغي، ومبلغه يرجع للعميل" : l.held ? (l.objection_open ? "اعتراض مفتوح" : `محجوز لين ${localDate(l.release_at!)}`) : "مستحق"}
             {" · "}{l.paid_to === "partner" ? "استلمت كاش" : "استلمته ترباس"} · العمولة {sar(l.commission)}
             {l.points_payout ? ` · عن النقاط ${sar(l.points_payout)}` : ""}{l.tow_fee ? ` · سطحة ${sar(l.tow_fee)} مو لك` : ""}
           </T>

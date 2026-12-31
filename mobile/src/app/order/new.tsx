@@ -15,9 +15,11 @@ type Reward = { reward_id: number; service_def_id: number; service_name: string;
 
 export default function NewOrder() {
   const p = useLocalSearchParams<{ offer_id?: string; product_id?: string; title: string; price: string; diagnosis?: string;
-    service_def_id?: string; code?: string }>();
+    service_def_id?: string; code?: string; grade?: string }>();
   const isProduct = !!p.product_id;
   const [price, setPrice] = useState(Number(p.price));
+  const [grade, setGrade] = useState(p.grade ?? "");
+  const [name, setName] = useState(p.title);
   const [offerId, setOfferId] = useState(p.offer_id ? Number(p.offer_id) : undefined);
   const [cars, setCars] = useState<{ id: number; label: string }[]>([]);
   const [carId, setCarId] = useState<number | null>(null);
@@ -48,7 +50,8 @@ export default function NewOrder() {
   }, []);
   // a service's price depends on the car: fetch this workshop's price for the chosen car
   const loadPrice = () => {
-    if (isProduct) { api<{ price: number }>(`/products/${p.product_id}`).then((x) => setPrice(x.price)).catch(() => {}); return; }
+    if (isProduct) { api<{ price: number; grade?: string; name?: string }>(`/products/${p.product_id}`)
+      .then((x) => { setPrice(x.price); setGrade(x.grade ?? ""); setName(x.name ?? p.title); }).catch(() => {}); return; }
     if (!carId) return;
     setUsePoints(false);
     api<Reward[]>("/me/rewards", { query: { car_id: carId } }).then((rs) => setReward(rs.find((r) => r.service_name === p.title) ?? null));
@@ -71,7 +74,7 @@ export default function NewOrder() {
       const o = await api<{ id: number }>("/orders", { body: {
         offer_id: offerId, product_id: isProduct ? Number(p.product_id) : undefined,
         car_id: carId, quantity: qty, delivery_option: isProduct ? delivery : "pickup", payment_method: pay,
-        use_points: usePoints, expected_total: Math.round(total * 100) / 100, delivery_address: isProduct && delivery !== "pickup" ? address : "", note,
+        use_points: usePoints, expected_total: Math.round(total * 100) / 100, expected_grade: isProduct ? grade : "", delivery_address: isProduct && delivery !== "pickup" ? address : "", note,
         tow, tow_trip: towTrip, tow_truck: towTruck, tow_address: tow ? towAddress : "", ...(company ? { payment_method: "company" } : {}) } });
       router.replace({ pathname: "/order/[id]", params: { id: o.id } });
     } catch (e: any) { setErr(e.message); if (e.status === 409) loadPrice(); } finally { setBusy(false); }
@@ -80,7 +83,7 @@ export default function NewOrder() {
   return (
     <Screen>
       <ScrollView>
-        <Title>{p.title}</Title>
+        <Title>{name}</Title>
         {cars.length > 0 && (
           <>
             <T bold>لأي سيارة؟</T>
@@ -91,6 +94,7 @@ export default function NewOrder() {
           </>
         )}
         <Card><T>السعر: {sar(price)}{isProduct ? " للحبة" : " أجرة يد لسيارتك"}</T>
+          {isProduct && !!grade && <T muted>الدرجة: {grade}</T>}
           {!isProduct && <T muted>لو احتاجت سيارتك شي زيادة (مثل برمجة أو قطعة)، الورشة ترسل لك إضافة بسعرها وأنت توافق أو ترفض.</T>}
           {!fits && <T style={{ color: "#C0392B" }}>هالورشة ما تقدم هالخدمة لهالسيارة، ارجع واختر ورشة ثانية.</T>}
         </Card>

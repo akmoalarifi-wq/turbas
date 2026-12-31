@@ -13,7 +13,7 @@ from ..models import (
     VehicleModel, utcnow,
 )
 from ..security import Principal, current_principal
-from ..services import area_names, brand_group, car_owner_ok, offer_fit, partner_ratings, public_partner, rates, shown_grade
+from ..services import area_names, brand_group, car_owner_ok, offer_fit, partner_ratings, public_partner, rates, shown_grade, shown_name
 from ..storage import get_storage
 
 router = APIRouter(tags=["catalog"])
@@ -211,7 +211,7 @@ def products(
     ratings = partner_ratings(db, list({p.id for _, p in rows}))
     names = area_names(db)
     out = [{
-        "id": pr.id, "kind": pr.kind, "name": pr.name, "brand": pr.brand, "grade": shown_grade(db, pr),
+        "id": pr.id, "kind": pr.kind, "name": shown_name(db, pr), "brand": pr.brand, "grade": shown_grade(db, pr),
         "part_number": pr.part_number, "price": pr.price, "warranty_days": pr.warranty_days,
         "tire_size": f"{pr.tire_width}/{pr.tire_aspect}R{pr.tire_rim}" if pr.tire_width else None,
         "battery_ah": pr.battery_ah, "battery_group": pr.battery_group, "viscosity": pr.viscosity, "volume_l": pr.volume_l,
@@ -227,7 +227,7 @@ def product_price(product_id: int, db: Session = Depends(get_db)):
     x = db.get(Product, product_id)
     if not x or not x.active or not db.get(Partner, x.partner_id).active:
         raise HTTPException(404, "المنتج غير متاح")
-    return {"id": x.id, "price": x.price, "in_stock": x.stock > 0}
+    return {"id": x.id, "price": x.price, "in_stock": x.stock > 0, "name": shown_name(db, x), "grade": shown_grade(db, x)}
 
 
 @router.get("/reference")
