@@ -412,6 +412,10 @@ BATTERY_AH = [35, 45, 55, 60, 65, 70, 75, 80, 90, 95, 100, 110, 120, 150, 200]
 
 # Car groups for pricing: a workshop can set one price per group instead of per make.
 CAR_GROUPS = [("asian", "ياباني وكوري"), ("american", "أمريكي"), ("european", "أوروبي"), ("chinese", "صيني")]
+from .catalog_more import merged as _merged  # noqa: E402  (models added from the Saudi lists)
+
+VEHICLES = _merged(VEHICLES)
+
 BRAND_GROUP = {
     **{b: "asian" for b in ("Toyota", "Lexus", "Nissan", "Infiniti", "Hyundai", "Kia", "Genesis", "Honda", "Mazda",
                             "Mitsubishi", "Suzuki", "Isuzu")},

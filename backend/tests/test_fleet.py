@@ -142,6 +142,8 @@ def test_withdraw_takes_only_the_gift_of_the_withdrawn_cash(client):
     cust = login(client, "0551235002")
     _topup(client, admin, cust, 5000, "TRX-3001")
     assert _wallet(client, cust) == (5000, 150)
+    q = client.get("/api/v1/me/wallet/withdraw-quote", headers=cust, params={"amount": 2000}).json()
+    assert (q["gift_lost"], q["gift_left"]) == (60, 90)
     r = client.post("/api/v1/me/wallet/withdraw-request", headers=cust, json={"amount": 2000}).json()
     assert r["gift_lost"] == 60 and r["clawback"] == 0 and r["gift_left"] == 90
     # held at once, so it can't be spent while the admin sends it

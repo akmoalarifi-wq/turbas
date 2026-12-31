@@ -1,7 +1,7 @@
 """The signed-in customer: profile, cars, points and tier, account deletion."""
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import Query, APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
@@ -144,6 +144,16 @@ class WithdrawIn(BaseModel):
     amount: float = Field(ge=0.01, le=10_000_000)
 
 
+@router.get("/wallet/withdraw-quote")
+def withdraw_quote(amount: float = Query(gt=0, le=10_000_000), p: Principal = Depends(require_customer),
+                   db: Session = Depends(get_db)):
+    """What a withdrawal of this amount would take off the gift, before they ask for it."""
+    otype, oid = wallet_owner(db, p.id)
+    q = withdrawal_quote(db, otype, oid, round(amount, 2))
+    return {"ok": q["ok"], "gift_lost": q["forfeit"], "clawback": q["clawback"], "gift_left": q["gift_after"],
+            "withdrawable": withdrawable(db, otype, oid)}
+
+
 @router.post("/wallet/withdraw-request", status_code=201)
 def withdraw_request(body: WithdrawIn, p: Principal = Depends(require_customer), db: Session = Depends(get_db)):
     otype, oid = wallet_owner(db, p.id)
@@ -265,6 +275,22 @@ def make_default(car_id: int, p: Principal = Depends(require_customer), db: Sess
     car.is_default = True
     db.commit()
     return _car_out(car, db)
+
+
+class CarBatteryIn(BaseModel):
+    battery_ah: int | None = Field(default=None, ge=20, le=250)
+
+
+@router.put("/cars/{car_id}/battery")
+def set_car_battery(car_id: int, body: CarBatteryIn, p: Principal = Depends(require_customer),
+                    db: Session = Depends(get_db)):
+    """The amps written on the car's own battery, for "المناسب لسيارتي" in batteries."""
+    car = db.get(Car, car_id)
+    if not car_owner_ok(db, car, p.id):
+        raise HTTPException(404, "السيارة غير موجودة")
+    car.battery_ah = body.battery_ah
+    db.commit()
+    return {"ok": True, "fit": car_fit(db, car)}
 
 
 @router.delete("/cars/{car_id}")

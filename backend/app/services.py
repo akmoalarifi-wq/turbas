@@ -301,9 +301,11 @@ def car_fit(db: Session, car: Car) -> dict:
     empty values: the app then says so and doesn't pretend a part fits."""
     g = car_generation(db, car)
     sizes = [x for x in (g.tire_sizes.split(",") if g and g.tire_sizes else []) if x]
+    confirmed = bool(g and (g.battery_group or g.battery_ah) and g.battery_source)
     return {"listed": bool(car.model_id), "generation_id": g.id if g else None,
-            "battery_group": g.battery_group if g else "", "battery_ah": g.battery_ah if g else None,
-            "battery_confirmed": bool(g and (g.battery_group or g.battery_ah) and g.battery_source),
+            "battery_group": g.battery_group if confirmed else "",
+            "battery_ah": g.battery_ah if confirmed else car.battery_ah,
+            "battery_confirmed": confirmed, "battery_from_owner": not confirmed and bool(car.battery_ah),
             "tire_sizes": sizes, "tire_confirmed": bool(sizes and g.tire_source)}
 
 

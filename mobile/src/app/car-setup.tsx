@@ -20,12 +20,18 @@ export default function CarSetup() {
   const [fuel, setFuel] = useState("petrol");
   const [color, setColor] = useState("");
   const [plate, setPlate] = useState("");
+  // "سيارتي مو موجودة": the make or the model isn't in our list, so they type it
+  const [noBrand, setNoBrand] = useState(false);
+  const [noModel, setNoModel] = useState(false);
+  const [customMake, setCustomMake] = useState("");
+  const [customModel, setCustomModel] = useState("");
+  const [find, setFind] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => { api<Opt[]>("/vehicles/brands").then(setBrands); }, []);
   useEffect(() => {
-    setModel(null); setGen(null); setModels([]);
+    setModel(null); setGen(null); setModels([]); setNoModel(false); setFind("");
     if (brand) api<Opt[]>("/vehicles/models", { query: { brand_id: brand } }).then(setModels);
   }, [brand]);
   useEffect(() => {
@@ -36,14 +42,18 @@ export default function CarSetup() {
   const save = async () => {
     setBusy(true); setErr(null);
     try {
-      await api("/me/cars", { body: { brand_id: brand, model_id: model, generation_id: gen?.id ?? null,
-        year: Number(year), cylinders: cyl, fuel, color, plate, is_default: true } });
+      const unlisted = noBrand || noModel;
+      await api("/me/cars", { body: { brand_id: noBrand ? null : brand, model_id: unlisted ? null : model,
+        generation_id: unlisted ? null : gen?.id ?? null, custom_make: noBrand ? customMake : "",
+        custom_model: unlisted ? customModel : "", year: Number(year), cylinders: cyl, fuel, color, plate, is_default: true } });
       await refresh();
       if (router.canGoBack()) router.back(); else router.replace("/home");
     } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
   };
 
-  const yearOk = gen ? Number(year) >= (gen.year_from ?? 0) && Number(year) <= (gen.year_to ?? 9999) : year.length === 4;
+  const unlisted = noBrand || noModel;
+  const picked = unlisted ? (noBrand ? customMake.trim().length >= 2 : !!brand) && customModel.trim().length >= 1 : !!brand && !!model;
+  const yearOk = gen && !unlisted ? Number(year) >= (gen.year_from ?? 0) && Number(year) <= (gen.year_to ?? 9999) : year.length === 4;
   return (
     <Screen>
       <ScrollView>
@@ -51,15 +61,32 @@ export default function CarSetup() {
         <T muted>نحتاجها عشان نعرض لك الخدمات والقطع اللي تناسبها</T>
         <T bold>الماركة</T>
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-          {brands.map((b) => <Chip key={b.id} label={b.name_ar!} on={brand === b.id} onPress={() => setBrand(b.id)} />)}
+          {brands.map((b) => <Chip key={b.id} label={b.name_ar!} on={!noBrand && brand === b.id}
+            onPress={() => { setNoBrand(false); setBrand(b.id); }} />)}
+          <Chip label="ماركتي مو موجودة" on={noBrand} onPress={() => { setNoBrand(true); setBrand(null); setNoModel(true); }} />
         </View>
-        {models.length > 0 && <T bold>الموديل</T>}
+        {noBrand && <Input placeholder="اكتب الماركة" value={customMake} onChangeText={setCustomMake} maxLength={40} />}
+        {models.length > 0 && !noBrand && (
+          <>
+            <T bold>الموديل</T>
+            {models.length > 12 && <Input placeholder="ابحث عن الموديل" value={find} onChangeText={setFind} maxLength={30} />}
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {models.filter((m) => !find.trim() || `${m.name_ar} ${(m as any).name_en ?? ""}`.toLowerCase().includes(find.trim().toLowerCase()))
+                .map((m) => <Chip key={m.id} label={m.name_ar!} on={!noModel && model === m.id}
+                  onPress={() => { setNoModel(false); setModel(m.id); }} />)}
+              <Chip label="سيارتي مو موجودة" on={noModel} onPress={() => { setNoModel(true); setModel(null); }} />
+            </View>
+          </>
+        )}
+        {(noBrand || noModel) && (
+          <>
+            <Input placeholder="اكتب الموديل" value={customModel} onChangeText={setCustomModel} maxLength={40} />
+            <T muted>نضيفها للقائمة قريب. لين ذاك نعرض لك الأسعار العامة، وما نقدر نأكد لك وش يناسبها من القطع والكفرات.</T>
+          </>
+        )}
+        {gens.length > 0 && !noModel && <T bold>الجيل</T>}
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-          {models.map((m) => <Chip key={m.id} label={m.name_ar!} on={model === m.id} onPress={() => setModel(m.id)} />)}
-        </View>
-        {gens.length > 0 && <T bold>الجيل</T>}
-        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-          {gens.map((g) => <Chip key={g.id} label={g.label!} on={gen?.id === g.id} onPress={() => setGen(g)} />)}
+          {!noModel && gens.map((g) => <Chip key={g.id} label={g.label!} on={gen?.id === g.id} onPress={() => setGen(g)} />)}
         </View>
         <Input placeholder="سنة الصنع" keyboardType="number-pad" maxLength={4} value={year} onChangeText={setYear} />
         <T bold>الوقود</T>
@@ -78,7 +105,7 @@ export default function CarSetup() {
         <Input placeholder="اللون" value={color} onChangeText={setColor} maxLength={30} />
         <Input placeholder="رقم اللوحة (اختياري، مفيد للشركات)" value={plate} onChangeText={setPlate} maxLength={20} />
         <ErrorText msg={err} />
-        <Button title="حفظ" onPress={save} busy={busy} disabled={!brand || !model || !yearOk || cyl === null} />
+        <Button title="حفظ" onPress={save} busy={busy} disabled={!picked || !yearOk || cyl === null} />
       </ScrollView>
     </Screen>
   );

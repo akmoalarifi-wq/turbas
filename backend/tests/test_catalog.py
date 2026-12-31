@@ -19,7 +19,7 @@ def test_vehicle_catalog():
             for y1, y2 in gens:
                 assert 1990 <= y1 <= y2 <= 2027, (b_en, m_en, y1, y2)
                 if prev_end is not None:
-                    assert y1 == prev_end + 1, f"gap or overlap in {b_en} {m_en}"
+                    assert y1 > prev_end, f"overlap in {b_en} {m_en}"  # a gap is fine: some models paused
                 prev_end = y2
 
 

@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import catalog_data as D
+from . import fit_data as FIT
 from .config import get_settings
 from .db import Base, get_engine
 from .models import (
@@ -53,8 +54,16 @@ def seed_catalog(db: Session) -> None:
                 m = VehicleModel(brand_id=b.id, name_ar=mar, name_en=men)
                 db.add(m)
                 db.flush()
-                for y1, y2 in gens:
-                    db.add(VehicleGeneration(model_id=m.id, year_from=y1, year_to=y2))
+            have = {(g.year_from, g.year_to): g for g in
+                    db.scalars(select(VehicleGeneration).where(VehicleGeneration.model_id == m.id))}
+            for y1, y2 in gens:  # older generations added to the list later reach existing databases too
+                g = have.get((y1, y2))
+                if not g:
+                    g = VehicleGeneration(model_id=m.id, year_from=y1, year_to=y2)
+                    db.add(g)
+                sizes = FIT.T.get((en, men, y1, y2))
+                if sizes and (not g.tire_source or g.tire_source == FIT.SRC):
+                    g.tire_sizes, g.tire_source = sizes, FIT.SRC
     db.flush()
     for sname, cost in D.DEFAULT_REWARDS:
         sd = db.scalar(select(ServiceDef).where(ServiceDef.name == sname))

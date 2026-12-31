@@ -126,6 +126,8 @@ class Car(Base):
     model_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_models.id"), nullable=True)
     custom_make: Mapped[str] = mapped_column(String(40), default="", server_default="")
     custom_model: Mapped[str] = mapped_column(String(40), default="", server_default="")
+    # what the customer read off their own battery, used for "المناسب لسيارتي" when we have no confirmed size
+    battery_ah: Mapped[int | None] = mapped_column(Integer, nullable=True)
     generation_id: Mapped[int | None] = mapped_column(ForeignKey("vehicle_generations.id"), nullable=True)
     year: Mapped[int] = mapped_column(Integer)
     cylinders: Mapped[int] = mapped_column(Integer)

@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useFocusEffect } from "expo-router";
 import { ScrollView, Text, View } from "react-native";
 import { api, sar } from "../lib/api";
@@ -8,7 +8,7 @@ import { Button, C, Card, Chip, ErrorText, Input, Loading, T } from "../componen
 type Wallet = { balance: number; cash: number; gift: number; withdrawable: number; owner: string; pending_withdrawal: { id: number; amount: number } | null; bonus: { base: number; transfer: number; min: number }; note: string;
   entries: { amount: number; kind: string; bucket: string; note: string; at: string }[]; pending_topups: { id: number; amount: number; method: string }[] };
 const KIND: Record<string, string> = { topup: "شحن", bonus: "🎁 هدية ترباس", spend: "طلب", refund: "إرجاع", payment: "سداد",
-  withdraw: "سحب", forfeit: "🎁 الهدية انتهت مع السحب", clawback: "خصم هدية" };
+  withdraw: "سحب", forfeit: "🎁 هدية المبلغ المسحوب", clawback: "خصم هدية" };
 
 /** المحفظة: prepaid credit with a bonus, for companies and individuals. */
 export default function WalletScreen() {
@@ -20,6 +20,14 @@ export default function WalletScreen() {
   const [err, setErr] = useState<string | null>(null);
   const [out, setOut] = useState("");
   const [sure, setSure] = useState(false);
+  type Quote = { ok: boolean; gift_lost: number; clawback: number; gift_left: number };
+  const [quote, setQuote] = useState<Quote | null>(null);
+  useEffect(() => {  // what this amount would take off the gift, shown before they ask
+    const v = Number(out);
+    if (!(v > 0)) { setQuote(null); return; }
+    const t = setTimeout(() => api<Quote>("/me/wallet/withdraw-quote", { query: { amount: v } }).then(setQuote).catch(() => setQuote(null)), 300);
+    return () => clearTimeout(t);
+  }, [out]);
   const load = async () => setW(await api<Wallet>("/me/wallet"));
   useFocusEffect(useCallback(() => { load(); }, []));
   if (!w) return <Loading />;
@@ -72,12 +80,15 @@ export default function WalletScreen() {
       {canTopup && (w.pending_withdrawal ? <T muted>طلب سحب {sar(w.pending_withdrawal.amount)} قيد المراجعة</T> : w.withdrawable > 0 && (
         <Card>
           <T bold>سحب الكاش</T>
-          {w.withdrawable < w.cash && <T muted>تقدر تسحب {sar(w.withdrawable)}، لأنك صرفت من الهدية قبل ما تصرف الكاش اللي جابها، فينخصم الفرق.</T>}
+          {w.withdrawable < w.cash && <T muted>تقدر تسحب {sar(w.withdrawable)}، لأنك صرفت من الهدية أكثر من نصيب الكاش اللي صرفته، فينخصم الفرق.</T>}
           <Input placeholder={`المبلغ (لين ${sar(w.withdrawable)})`} keyboardType="number-pad" value={out} onChangeText={(v) => { setOut(v.replace(/\D/g, "")); setSure(false); }} />
-          {w.gift > 0 && <T>تنبيه: لو سحبت تنتهي هديتك ({sar(w.gift)}) وما ترجع.</T>}
+          {w.gift > 0 && !quote && <T muted>لو سحبت، تنشال هدية المبلغ اللي تسحبه بس. هدية الفلوس اللي صرفتها تبقى لك للطلبات.</T>}
+          {!!quote && (quote.gift_lost > 0 || quote.clawback > 0) && (
+            <T>لو سحبت {sar(Number(out))}: تنشال {sar(quote.gift_lost)} من الهدية{quote.clawback > 0 ? `، وينخصم ${sar(quote.clawback)} مقابل هدية صرفتها فوق نصيبك` : ""}، ويبقى لك {sar(quote.gift_left)} هدية للطلبات.</T>
+          )}
           <Button kind={sure ? "primary" : "ghost"} title={sure ? "أكيد، اطلب السحب" : "اطلب السحب"}
             disabled={!(Number(out) > 0 && Number(out) <= w.withdrawable)} onPress={async () => {
-              if (w.gift > 0 && !sure) { setSure(true); return; }
+              if ((quote?.gift_lost ?? 0) + (quote?.clawback ?? 0) > 0 && !sure) { setSure(true); return; }
               setErr(null);
               try { const r = await api<{ how: string }>("/me/wallet/withdraw-request", { body: { amount: Number(out) } }); setMsg(r.how); setOut(""); setSure(false); await load(); }
               catch (e: any) { setErr(e.message); }

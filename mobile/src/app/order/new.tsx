@@ -28,9 +28,13 @@ export default function NewOrder() {
   const [address, setAddress] = useState("");
   const [note, setNote] = useState("");
   const [tow, setTow] = useState(false);
-  const [towInfo, setTowInfo] = useState({ fee: 120, max_km: 25 });
-  useEffect(() => { api<{ tow?: { fee: number; max_km: number } }>("/home").then((h) => h.tow && setTowInfo(h.tow)).catch(() => {}); }, []);
-  const TOW_FEE = towInfo.fee;
+  type TowInfo = { fee: number; round_fee: number; hyd_fee: number; hyd_round_fee: number; max_km: number };
+  const [towInfo, setTowInfo] = useState<TowInfo>({ fee: 120, round_fee: 240, hyd_fee: 200, hyd_round_fee: 400, max_km: 25 });
+  useEffect(() => { api<{ tow?: TowInfo }>("/home").then((h) => h.tow && setTowInfo({ ...towInfo, ...h.tow })).catch(() => {}); }, []);
+  const [towTrip, setTowTrip] = useState<"one_way" | "round">("one_way");
+  const [towTruck, setTowTruck] = useState<"regular" | "hydraulic">("regular");
+  const TOW_FEE = towTruck === "hydraulic" ? (towTrip === "round" ? towInfo.hyd_round_fee : towInfo.hyd_fee)
+    : (towTrip === "round" ? towInfo.round_fee : towInfo.fee);
   const [towAddress, setTowAddress] = useState("");
   const { me } = useAuth();
   const company = me?.company;
@@ -68,7 +72,7 @@ export default function NewOrder() {
         offer_id: offerId, product_id: isProduct ? Number(p.product_id) : undefined,
         car_id: carId, quantity: qty, delivery_option: isProduct ? delivery : "pickup", payment_method: pay,
         use_points: usePoints, expected_total: Math.round(total * 100) / 100, delivery_address: isProduct && delivery !== "pickup" ? address : "", note,
-        tow, tow_address: tow ? towAddress : "", ...(company ? { payment_method: "company" } : {}) } });
+        tow, tow_trip: towTrip, tow_truck: towTruck, tow_address: tow ? towAddress : "", ...(company ? { payment_method: "company" } : {}) } });
       router.replace({ pathname: "/order/[id]", params: { id: o.id } });
     } catch (e: any) { setErr(e.message); if (e.status === 409) loadPrice(); } finally { setBusy(false); }
   };
@@ -128,9 +132,18 @@ export default function NewOrder() {
         })()}
         {!isProduct && (
           <Card>
-            <Chip label={tow ? "✓ سطحة توصّل السيارة وترجعها" : "🚚 أبي سطحة توصّل السيارة وترجعها"} on={tow} onPress={() => setTow(!tow)} />
+            <Chip label={tow ? "✓ أبي سطحة" : "🚚 أبي سطحة توصّل السيارة للورشة"} on={tow} onPress={() => setTow(!tow)} />
             {tow && <>
-              <T muted>السطحة {sar(TOW_FEE)} ذهاب ورجعة لين {towInfo.max_km} كم. أبعد من كذا يتفق معك فريق ترباس على السعر قبل ما تتحرك.</T>
+              <View style={{ flexDirection: "row-reverse", flexWrap: "wrap" }}>
+                <Chip label={`روحة بس · ${sar(towTruck === "hydraulic" ? towInfo.hyd_fee : towInfo.fee)}`} on={towTrip === "one_way"} onPress={() => setTowTrip("one_way")} />
+                <Chip label={`روحة ورجعة · ${sar(towTruck === "hydraulic" ? towInfo.hyd_round_fee : towInfo.round_fee)}`} on={towTrip === "round"} onPress={() => setTowTrip("round")} />
+              </View>
+              <View style={{ flexDirection: "row-reverse", flexWrap: "wrap" }}>
+                <Chip label="سطحة عادية" on={towTruck === "regular"} onPress={() => setTowTruck("regular")} />
+                <Chip label="سطحة هيدروليك" on={towTruck === "hydraulic"} onPress={() => setTowTruck("hydraulic")} />
+              </View>
+              <T muted>الهيدروليك تنزل لين الأرض، تناسب السيارة الواطية أو الرياضية، واللي كفراتها ما تمشي، أو المصدومة.</T>
+              <T muted>السطحة {sar(TOW_FEE)} {towTrip === "round" ? "روحة ورجعة" : "روحة للورشة"} لين {towInfo.max_km} كم. أبعد من كذا يتفق معك فريق ترباس على السعر قبل ما تتحرك.</T>
               <Input placeholder="وين السيارة؟ (الحي والشارع)" value={towAddress} onChangeText={setTowAddress} maxLength={300} multiline />
             </>}
           </Card>

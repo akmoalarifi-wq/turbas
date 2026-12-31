@@ -15,7 +15,8 @@ const S = {
   commission_workshop: 0.15, commission_parts_commercial: 0.1, commission_genuine: 0.06, loyalty_workshop: 0.05, loyalty_shop: 0.02,
   point_value: 0.05, redemption_share: 0.5,
   no_show_limit: 3, no_show_suspend_days: 14,
-  wallet_bonus: 0.01, wallet_bonus_company: 0.02, wallet_bonus_transfer: 0.03, topup_bonus_min: 500, tow_fee: 120, tow_driver_share: 100, tow_max_km: 25, fraud_penalty: 10000,
+  wallet_bonus: 0.01, wallet_bonus_company: 0.02, wallet_bonus_transfer: 0.03, topup_bonus_min: 500, tow_fee: 120, tow_driver_share: 100, tow_fee_round: 240, tow_driver_share_round: 200, tow_fee_hyd: 200,
+  tow_driver_share_hyd: 150, tow_fee_hyd_round: 400, tow_driver_share_hyd_round: 300, tow_max_km: 25, fraud_penalty: 10000,
   objection_days_workshop: 3, objection_days_shop: 7,
   fee_to_workshop: 25, fee_to_customer: 35, silver: 3000, platinum: 10000, silver_bonus: 0.1, platinum_bonus: 0.2,
 };
@@ -81,8 +82,13 @@ const byId = (t: string, id: number) => db[t].find((r: Any) => r.id === Number(i
   P("BT-1001", { kind: "batteries", name: "بطارية أمرون 100 أمبير", brand: "أمرون", price: 560, warranty_days: 540, battery_ah: 100 });
   P("OL-1001", { kind: "oils", name: "زيت موبيل 1 5W-30", brand: "موبيل", price: 185, viscosity: "5W-30", volume_l: 4 });
   P("OL-1001", { kind: "oils", name: "زيت شل هيلكس 10W-40", brand: "شل", price: 120, viscosity: "10W-40", volume_l: 4 });
-  P("PR-1001", { kind: "parts", name: "فحمات أمامية كامري 2018-2024", brand: "تويوتا", grade: "أصلي", part_number: "04465-06180", price: 280, warranty_days: 90 });
-  P("PR-1001", { kind: "parts", name: "فلتر زيت تويوتا", brand: "تويوتا", grade: "أصلي", part_number: "04152-YZZA6", price: 35 });
+  const cam = model("Camry"), camGen = db.generations.find((g: Any) => g.model_id === cam.id && g.year_from === 2018);
+  P("PR-1001", { kind: "parts", name: "فحمات أمامية كامري 2018-2024", brand: "تويوتا", grade: "أصلي", part_number: "04465-06180", price: 280, warranty_days: 90,
+    fits_brand_id: cam.brand_id, fits_model_id: cam.id, fits_generation_id: camGen?.id ?? null });
+  P("PR-1001", { kind: "parts", name: "فلتر زيت تويوتا", brand: "تويوتا", grade: "أصلي", part_number: "04152-YZZA6", price: 35, fits_brand_id: cam.brand_id });
+  P("PR-1001", { kind: "parts", name: "فحمات أمامية باترول 2010-2024", brand: "نيسان", grade: "أصلي", part_number: "D1060-1LB0A", price: 340, warranty_days: 90,
+    fits_brand_id: model("Patrol").brand_id, fits_model_id: model("Patrol").id });
+  P("PR-1001", { kind: "parts", name: "مساحات زجاج عامة", brand: "بوش", price: 45 });
   for (const p of db.products) p.image_url = null;
 
   // a sample customer with history so the workshop app has orders to show
@@ -113,8 +119,18 @@ const byId = (t: string, id: number) => db[t].find((r: Any) => r.id === Number(i
 })();
 
 function carSummary(car: Any) {
-  const b = byId("brands", car.brand_id), m = byId("models", car.model_id);
-  return `${b?.name_ar ?? ""} ${m?.name_ar ?? ""} ${car.year} · ${car.cylinders} سلندر`;
+  const b = car.brand_id ? byId("brands", car.brand_id) : null, m = car.model_id ? byId("models", car.model_id) : null;
+  return `${b?.name_ar ?? car.custom_make ?? ""} ${m?.name_ar ?? car.custom_model ?? ""} ${car.year} · ${car.cylinders} سلندر`;
+}
+// what we know fits a car (services.car_fit): sourced sizes only, the owner's own battery amps otherwise
+function carFit(car: Any) {
+  const g = car.generation_id ? byId("generations", car.generation_id) : car.model_id
+    ? db.generations.find((x: Any) => x.model_id === car.model_id && x.year_from <= car.year && x.year_to >= car.year) : null;
+  const sizes = g?.tire_sizes ? String(g.tire_sizes).split(",").filter(Boolean) : [];
+  const confirmed = !!(g && (g.battery_group || g.battery_ah) && g.battery_source);
+  return { listed: !!car.model_id, generation_id: g?.id ?? null, battery_group: confirmed ? g.battery_group : "",
+    battery_ah: confirmed ? g.battery_ah : car.battery_ah ?? null, battery_confirmed: confirmed,
+    battery_from_owner: !confirmed && !!car.battery_ah, tire_sizes: sizes, tire_confirmed: !!(sizes.length && g.tire_source) };
 }
 
 // ---------- helpers mirrored from services.py ----------
@@ -206,7 +222,7 @@ function orderView(o: Any, role: string) {
     delivery_fee: o.delivery_fee, points_discount: o.points_discount, total: o.total, warranty_days: o.warranty_days,
     car: o.car_summary, appointment_at: o.appointment_at, delivered_at: o.delivered_at, created_at: o.created_at,
     cancel_reason: o.cancel_reason, note: o.customer_note ?? "", no_show: !!o.no_show,
-    tow: !!o.tow, tow_fee: o.tow_fee ?? 0, approval: o.approval ?? "none", company: !!o.company_id,
+    tow: !!o.tow, tow_fee: o.tow_fee ?? 0, tow_trip: o.tow ? o.tow_trip ?? "round" : "", tow_truck: o.tow ? o.tow_truck ?? "regular" : "", approval: o.approval ?? "none", company: !!o.company_id,
     objection: (() => { const ob = db.objections.find((x: Any) => x.order_id === o.id); return ob ? { status: ob.status, reason: ob.reason, note: ob.note } : null; })(),
     objection_until: o.objection_until ?? null,
     can_object: role === "customer" && !db.objections.some((x: Any) => x.order_id === o.id) && o.payment_status === "paid" && windowOpen(o),
@@ -248,6 +264,7 @@ function loadOrder(id: number) {
     || (who?.role === "partner" && o.partner_id === who.id && !["pending", "rejected"].includes(o.approval)));
   return ok ? o : fail(404, "الطلب غير موجود");
 }
+const towKey = (truck: string, trip: string) => `tow_fee${truck === "hydraulic" ? "_hyd" : ""}${trip === "round" ? "_round" : ""}`;
 // the tow goes to the driver and Terbas, so it isn't the workshop's sale
 const partnerBase = (o: Any) => Math.round((o.total - (o.tow_fee ?? 0)) * 100) / 100;
 const recompute = (o: Any) => { o.total = Math.round((o.labor_price + o.parts_price + o.delivery_fee + (o.tow_fee ?? 0) - o.points_discount) * 100) / 100; };
@@ -281,34 +298,88 @@ function walletCharge(uid: number, amount: number, orderId: number, note: string
   if (fromGift > 0) walletAdd(t, id, -fromGift, "spend", note, orderId, "gift");
 }
 db.withdrawals = [];
-// gift is earned as the topped-up cash is really spent; gift used beyond that comes off a withdrawal
-function giftOwed(t: string, id: number) {
-  const rows = db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id);
-  const sum = (f: (e: Any) => boolean) => rows.filter(f).reduce((a: number, e: Any) => a + e.amount, 0);
-  const taken = -sum((e) => e.kind === "clawback");
-  const topped = sum((e) => e.kind === "topup"), granted = sum((e) => e.kind === "bonus");
-  if (topped <= 0 || granted <= 0) return { owed: 0, taken: r2(taken) };
-  const live = (e: Any) => !!e.order_id && byId("orders", e.order_id)?.status !== "cancelled";
-  const cashUsed = -sum((e) => e.bucket === "cash" && ["spend", "refund"].includes(e.kind) && live(e));
-  const giftUsed = -sum((e) => e.bucket === "gift" && ["spend", "refund"].includes(e.kind) && live(e));
-  return { owed: r2(Math.max(0, giftUsed - granted * Math.min(1, Math.max(cashUsed, 0) / topped))), taken: r2(taken) };
+// The top-up gift, as the server works it out (services.gift_book): each top-up's cash is a lot with its gift rate;
+// orders spend the oldest cash, a withdrawal takes the newest. A withdrawal of X takes back only the gift of X at its
+// lot's rate; the gift of cash really spent stays, for orders only.
+type Lot = [number, number];
+function takeLots(lots: Lot[], amount: number, lifo: boolean): [number, number][] {
+  const out: [number, number][] = []; let left = amount;
+  const idx = lots.map((_, i) => i); if (lifo) idx.reverse();
+  for (const i of idx) {
+    if (left <= 1e-9) break;
+    const part = Math.min(left, lots[i][0]);
+    if (part > 0) { lots[i][0] -= part; out.push([i, part]); left -= part; }
+  }
+  return out;
 }
-const clawbackDue = (t: string, id: number) => { const g = giftOwed(t, id); return r2(Math.max(0, g.owed - g.taken)); };
+function restoreLots(lots: Lot[], used: [number, number][], amount: number) {
+  let left = amount;
+  while (used.length && left > 1e-9) {
+    const [i, part] = used[used.length - 1], back = Math.min(part, left);
+    lots[i][0] += back; left -= back;
+    if (back >= part - 1e-9) used.pop(); else used[used.length - 1] = [i, part - back];
+  }
+  return left;
+}
+function giftBook(t: string, id: number, withdrawNow = 0) {
+  const rows = db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id);
+  const bonusOf: Record<string, number> = {};
+  rows.forEach((e: Any, k: number) => { if (e.kind === "bonus") { const key = e.ref_id ?? `row${k - 1}`; bonusOf[key] = (bonusOf[key] ?? 0) + e.amount; } });
+  const lots: Lot[] = [], used: Record<string, [number, number][]> = {}, basis: Record<string, number> = {};
+  let granted = 0, giftSpent = 0, ledgerGift = 0, taken = 0, cash = 0;
+  rows.forEach((e: Any, k: number) => {
+    if (e.bucket === "gift") {
+      ledgerGift += e.amount;
+      if (e.kind === "bonus") granted += e.amount; else if (["spend", "refund"].includes(e.kind)) giftSpent -= e.amount;
+      return;
+    }
+    cash += e.amount;
+    if (e.kind === "clawback") taken -= e.amount;
+    if (e.kind === "topup" && e.amount > 0) lots.push([e.amount, (bonusOf[e.ref_id ?? `row${k}`] ?? 0) / e.amount]);
+    else if (e.kind === "spend" && e.amount < 0) (used[`o${e.order_id}`] ??= []).push(...takeLots(lots, -e.amount, false));
+    else if (e.kind === "refund" && e.amount > 0 && e.order_id != null) {
+      const rest = restoreLots(lots, used[`o${e.order_id}`] ?? [], e.amount); if (rest > 1e-9) lots.push([rest, 0]);
+    } else if (["withdraw", "clawback"].includes(e.kind) && e.amount < 0) {
+      const got = takeLots(lots, -e.amount, true);
+      (used[`${e.kind}${e.ref_id}`] ??= []).push(...got);
+      if (e.kind === "withdraw") basis[e.ref_id] = (basis[e.ref_id] ?? 0) + got.reduce((a, [i, part]) => a + part * lots[i][1], 0);
+    } else if (e.amount > 0) lots.push([e.amount, 0]);
+    else if (e.amount < 0) takeLots(lots, -e.amount, true);
+  });
+  const copy = lots.map(([a, r]) => [a, r] as Lot);
+  const nowBasis = withdrawNow ? takeLots(copy, withdrawNow, true).reduce((a, [i, part]) => a + part * copy[i][1], 0) : 0;
+  const entitled = granted - Object.values(basis).reduce((a, b) => a + b, 0) - nowBasis, desired = entitled - giftSpent;
+  return { cash: r2(cash), gift: r2(ledgerGift), keepGift: r2(Math.max(desired, 0)), owed: r2(Math.max(0, -desired)), taken: r2(taken) };
+}
+function withdrawalQuote(t: string, id: number, amount: number) {
+  const b = giftBook(t, id, amount);
+  const clawback = r2(Math.max(0, b.owed - b.taken)), forfeit = r2(Math.max(0, b.gift - b.keepGift));
+  return { ok: amount + clawback <= b.cash + 1e-9, clawback, forfeit, giftAfter: r2(b.gift - forfeit) };
+}
+function withdrawable(t: string, id: number) {
+  const cash = giftBook(t, id).cash;
+  if (cash <= 0) return 0;
+  if (withdrawalQuote(t, id, cash).ok) return r2(cash);
+  let lo = 0, hi = cash;
+  for (let n = 0; n < 40; n++) { const mid = (lo + hi) / 2; if (withdrawalQuote(t, id, mid).ok) lo = mid; else hi = mid; }
+  return Math.floor(lo * 100) / 100;
+}
+function settleGift(t: string, id: number) {
+  const b = giftBook(t, id), extra = r2(b.gift - b.keepGift);
+  if (extra > 0.005) walletAdd(t, id, -extra, "forfeit", "هدية مبلغ مسحوب", null, "gift");
+  const over = r2(b.taken - b.owed);
+  if (over > 0.005) walletAdd(t, id, over, "clawback", "إرجاع خصم الهدية");
+}
 function walletRefund(o: Any) {
+  let owner: [string, number] | null = null;
   for (const b of ["cash", "gift"]) {
     const spent = db.wallet.filter((e: Any) => e.order_id === o.id && e.bucket === b);
     const net = -spent.reduce((a: number, e: Any) => a + e.amount, 0);
     if (net <= 0) continue;
-    const [t, id] = [spent[0].owner_type, spent[0].owner_id];
-    walletAdd(t, id, net, "refund", "إرجاع طلب ملغي", o.id, b); // gift back to gift, never to cash
-    if (b === "gift" && db.withdrawals.some((w: Any) => w.owner_type === t && w.owner_id === id && w.created_at >= spent[0].created_at))
-      walletAdd(t, id, -net, "forfeit", "الهدية انتهت مع السحب", o.id, "gift");
+    owner = [spent[0].owner_type, spent[0].owner_id];
+    walletAdd(owner[0], owner[1], net, "refund", "إرجاع طلب ملغي", o.id, b); // gift back to gift, never to cash
   }
-  const any = db.wallet.find((e: Any) => e.order_id === o.id);
-  if (any) {
-    const g = giftOwed(any.owner_type, any.owner_id);
-    if (g.taken - g.owed > 0) walletAdd(any.owner_type, any.owner_id, r2(g.taken - g.owed), "clawback", "إرجاع خصم الهدية");
-  }
+  if (owner) settleGift(owner[0], owner[1]);
 }
 const companySpend = (cid: number, since: Date) => r2(db.orders.filter((o: Any) => o.company_id === cid && o.status !== "cancelled"
   && !["pending", "rejected"].includes(o.approval) && Date.parse(o.created_at) >= since.getTime()).reduce((a: number, o: Any) => a + o.total, 0));
@@ -383,7 +454,7 @@ function maintenance(cars: Any[]) {
       offer_id: big.id, product_id: null, title: byId("services", big.service_def_id).name, quantity: 1, delivery_option: "pickup",
       delivery_address: "", payment_method: "company", payment_status: "unpaid", status: "pending_confirm", labor_price: big.price,
       parts_price: 0, delivery_fee: 0, points_discount: 0, total: big.price + S.tow_fee, commission_rate: S.commission_workshop,
-      loyalty_rate: S.loyalty_workshop, approval: "pending", tow: true, tow_fee: S.tow_fee, tow_address: "حي المصانع، مستودع الشركة",
+      loyalty_rate: S.loyalty_workshop, approval: "pending", tow: true, tow_trip: "one_way", tow_truck: "regular", tow_fee: S.tow_fee, tow_address: "حي المصانع، مستودع الشركة",
       duration_days: 1, confirmed_at: null, no_show: false, warranty_days: big.warranty_days, appointment_at: null, delivered_at: null,
       created_at: now(), cancel_reason: "", points_awarded: false, customer_note: "الهايس يطلع دخان وقت التشغيل" };
     db.orders.push(o);
@@ -453,7 +524,8 @@ on("POST", "/auth/otp/verify", ({ b }) => {
 on("POST", "/auth/logout", () => ({ ok: true }));
 
 on("GET", "/areas", () => db.areas.filter((a: Any) => a.active).map(({ id, name }: Any) => ({ id, name })));
-on("GET", "/home", () => ({ tow: { fee: S.tow_fee, max_km: S.tow_max_km }, sections: db.sections, promotions: [] }));
+on("GET", "/home", () => ({ tow: { fee: S.tow_fee, round_fee: S.tow_fee_round, hyd_fee: S.tow_fee_hyd,
+  hyd_round_fee: S.tow_fee_hyd_round, max_km: S.tow_max_km }, sections: db.sections, promotions: [] }));
 on("GET", "/categories", ({ q }) => db.categories.filter((c: Any) => (q.parent_id ? c.parent_id === Number(q.parent_id) : c.parent_id === null))
   .sort((a: Any, b: Any) => a.sort - b.sort).map(({ id, slug, name, icon }: Any) => ({ id, slug, name, icon })));
 on("GET", "/services", ({ q }) => db.services.filter((s: Any) => (!q.category_id || s.category_id === Number(q.category_id)) && (!q.q || s.name.includes(q.q))));
@@ -499,17 +571,34 @@ on("GET", "/offers/for-my-car", ({ q }) => {
   if (!carOk(car, uid)) fail(404, "السيارة غير موجودة");
   return offers({ ...q, brand_id: car.brand_id, model_id: car.model_id, cylinders: car.cylinders, fuel: car.fuel });
 });
+// "المناسب لسيارتي" filters, as in catalog.products
+function fitOk(x: Any, q: Any) {
+  for (const [col, key] of [["fits_brand_id", "car_brand_id"], ["fits_model_id", "car_model_id"], ["fits_generation_id", "car_generation_id"]])
+    if (q[key] != null && x[col] != null && x[col] !== Number(q[key])) return false;
+  if (q.fit_only && String(q.fit_only) !== "false" && x.fits_brand_id == null && x.fits_model_id == null && x.fits_generation_id == null) return false;
+  if (q.battery_group) {
+    const ok = String(x.battery_group ?? "").toUpperCase() === String(q.battery_group).toUpperCase()
+      || (!x.battery_group && q.car_battery_ah != null && x.battery_ah === Number(q.car_battery_ah));
+    if (!ok) return false;
+  } else if (q.car_battery_ah != null && x.battery_ah !== Number(q.car_battery_ah)) return false;
+  if (q.tire_sizes) {
+    const sizes = String(q.tire_sizes).toUpperCase().split(",").map((t) => t.trim().replace("ZR", "R"));
+    if (!sizes.includes(`${x.tire_width}/${x.tire_aspect}R${x.tire_rim}`)) return false;
+  }
+  return true;
+}
 on("GET", "/products", ({ q }) => {
   const rows = db.products.filter((x: Any) => {
     const p = byId("partners", x.partner_id);
     const eq = (k: string) => q[k] === undefined || x[k] === (typeof x[k] === "number" ? Number(q[k]) : q[k]);
     return x.active && p.active && x.kind === q.kind && x.stock > 0 && (!q.area_id || p.area_id === Number(q.area_id))
       && (!q.brand || x.brand === q.brand) && (!q.q || x.name.includes(q.q) || x.part_number.includes(q.q))
-      && ["tire_width", "tire_aspect", "tire_rim", "battery_ah", "viscosity"].every(eq);
+      && ["tire_width", "tire_aspect", "tire_rim", "battery_ah", "viscosity"].every(eq)
+      && fitOk(x, q);
   }).map((x: Any) => ({
     id: x.id, kind: x.kind, name: x.name, brand: x.brand, grade: shownGrade(x), part_number: x.part_number, price: x.price,
     warranty_days: x.warranty_days, tire_size: x.tire_width ? `${x.tire_width}/${x.tire_aspect}R${x.tire_rim}` : null,
-    battery_ah: x.battery_ah, viscosity: x.viscosity, volume_l: x.volume_l, in_stock: x.stock > 0,
+    battery_ah: x.battery_ah, battery_group: x.battery_group ?? "", viscosity: x.viscosity, volume_l: x.volume_l, in_stock: x.stock > 0,
     provider: publicPartner(byId("partners", x.partner_id)), image_url: x.image_url,
   }));
   return sortRows(rows, q.sort).slice(0, 50);
@@ -526,7 +615,8 @@ on("GET", "/vehicles/generations", ({ q }) => db.generations.filter((g: Any) => 
 // me
 const carOut = (c: Any) => {
   const { id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default } = c;
-  return { label: carSummary(c), plate: c.plate ?? "", company: !!c.company_id, id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default };
+  return { label: carSummary(c), plate: c.plate ?? "", company: !!c.company_id, id, brand_id, model_id, generation_id, year, cylinders, fuel, color, is_default,
+    listed: !!model_id, fit: carFit(c) };
 };
 on("GET", "/me", () => {
   const uid = needCustomer(), u = byId("users", uid), spend = annualSpend(uid);
@@ -552,19 +642,33 @@ on("GET", "/me/cars", () => {
 });
 on("POST", "/me/cars", ({ b }) => {
   const uid = needCustomer();
-  const m = byId("models", b.model_id);
-  if (!m || m.brand_id !== Number(b.brand_id)) fail(422, "الموديل لا يتبع الماركة");
+  const unlisted = b.model_id == null;
+  if (unlisted) {  // "سيارتي مو موجودة": typed in, waits for the admin to add it
+    if (b.brand_id == null && String(b.custom_make ?? "").trim().length < 2) fail(422, "اكتب ماركة سيارتك");
+    if (String(b.custom_model ?? "").trim().length < 1) fail(422, "اكتب موديل سيارتك");
+    b.generation_id = null;
+  } else {
+    const m = byId("models", b.model_id);
+    if (!m || m.brand_id !== Number(b.brand_id)) fail(422, "الموديل لا يتبع الماركة");
+  }
   if (b.generation_id) {
     const g = byId("generations", b.generation_id);
-    if (!g || g.model_id !== m.id || b.year < g.year_from || b.year > g.year_to) fail(422, "الجيل لا يطابق الموديل أو السنة");
+    if (!g || g.model_id !== Number(b.model_id) || b.year < g.year_from || b.year > g.year_to) fail(422, "الجيل لا يطابق الموديل أو السنة");
   }
   const mine = myCars(uid);
   const def = !!b.is_default || mine.length === 0;
   if (def) mine.forEach((c: Any) => (c.is_default = false));
-  const car = { id: newId("cars"), user_id: uid, company_id: userOf(uid).company_id ?? null, plate: String(b.plate ?? "").trim().slice(0, 20), brand_id: Number(b.brand_id), model_id: Number(b.model_id), generation_id: b.generation_id ?? null,
+  const car = { id: newId("cars"), user_id: uid, company_id: userOf(uid).company_id ?? null, plate: String(b.plate ?? "").trim().slice(0, 20), brand_id: b.brand_id == null ? null : Number(b.brand_id), model_id: unlisted ? null : Number(b.model_id), generation_id: b.generation_id ?? null,
+    custom_make: b.brand_id == null ? maskContacts(String(b.custom_make ?? "").trim()) : "", custom_model: unlisted ? maskContacts(String(b.custom_model ?? "").trim()) : "", battery_ah: null,
     year: Number(b.year), cylinders: Number(b.cylinders), fuel: b.fuel, color: b.color ?? "", is_default: def };
   db.cars.push(car);
   return carOut(car);
+});
+on("PUT", "/me/cars/:id/battery", ({ p, b }) => {
+  const uid = needCustomer(), car = byId("cars", Number(p[0]));
+  if (!carOk(car, uid)) fail(404, "السيارة غير موجودة");
+  car.battery_ah = b.battery_ah == null ? null : Number(b.battery_ah);
+  return { ok: true, fit: carFit(car) };
 });
 on("DELETE", "/me/cars/:id", ({ p }) => {
   const uid = needCustomer(), car = byId("cars", Number(p[0]));
@@ -592,27 +696,32 @@ on("GET", "/me/maintenance", () => maintenance(myCars(needCustomer())));
 on("GET", "/me/wallet", () => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
   const { cash, gift } = walletParts(t, id);
-  return { balance: r2(cash + gift), cash, gift, owner: t, pending_withdrawal: null, withdrawable: r2(Math.max(0, cash - clawbackDue(t, id))),
+  return { balance: r2(cash + gift), cash, gift, owner: t, pending_withdrawal: null, withdrawable: withdrawable(t, id),
     bonus: { base: t === "company" ? S.wallet_bonus_company : S.wallet_bonus, transfer: S.wallet_bonus_transfer, min: S.topup_bonus_min },
     entries: db.wallet.filter((e: Any) => e.owner_type === t && e.owner_id === id).reverse().slice(0, 100)
       .map((e: Any) => ({ amount: e.amount, kind: e.kind, bucket: e.bucket, note: e.note, order_id: e.order_id, at: e.created_at })),
     pending_topups: db.topups.filter((x: Any) => x.owner_type === t && x.owner_id === id && x.status === "pending")
       .map((x: Any) => ({ id: x.id, amount: x.amount, method: x.method, at: x.created_at })),
-    note: "رصيدك قسمين: الكاش اللي شحنته تقدر تسحبه، وهدية ترباس تنصرف على الطلبات بس وتنصرف آخر شي. لو سحبت، تنتهي الهدية." };
+    note: "رصيدك قسمين: الكاش اللي شحنته تقدر تسحبه، وهدية ترباس تنصرف على الطلبات بس وتنصرف آخر شي. لو سحبت، تنشال هدية المبلغ المسحوب بس، وهدية اللي صرفته تبقى لك للطلبات." };
+});
+on("GET", "/me/wallet/withdraw-quote", ({ q }) => {
+  const uid = needCustomer(), [t, id] = walletOwner(uid), r = withdrawalQuote(t, id, Number(q.amount));
+  return { ok: r.ok, gift_lost: r.forfeit, clawback: r.clawback, gift_left: r.giftAfter, withdrawable: withdrawable(t, id) };
 });
 on("POST", "/me/wallet/withdraw-request", ({ b }) => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
   if (t === "company" && userOf(uid).company_role !== "manager") fail(403, "السحب من محفظة الشركة لمسؤول الشركة");
-  const { cash, gift } = walletParts(t, id), amount = Number(b.amount), due = clawbackDue(t, id), can = r2(Math.max(0, cash - due));
-  if (!(amount > 0) || amount > can + 1e-9)
-    fail(422, `تقدر تسحب لين ${can} ريال (الكاش بس${due > 0 ? `، وانخصم ${due} ريال هدية صرفتها قبل ما تصرف الكاش اللي جابها` : ""})`);
+  const amount = r2(Number(b.amount)), q = withdrawalQuote(t, id, amount);
+  if (!(amount > 0) || !q.ok)
+    fail(422, `تقدر تسحب لين ${withdrawable(t, id)} ريال. الهدية ما تنسحب، واللي صرفته من الهدية فوق نصيبك ينخصم من الكاش`);
   // in the demo the withdrawal goes through at once; in the real app it's held, the admin sends the money, then confirms
   db.withdrawals.push({ owner_type: t, owner_id: id, amount, created_at: now() });
-  walletAdd(t, id, -amount, "withdraw", "سحب");
-  if (due > 0) walletAdd(t, id, -due, "clawback", "هدية صرفتها قبل ما تصرف الكاش اللي جابها");
-  if (gift > 0) walletAdd(t, id, -gift, "forfeit", "", null, "gift");
-  return { id: db.withdrawals.length, gift_lost: gift, clawback: due,
-    how: `بالتجربة انسحب المبلغ مباشرة${gift > 0 ? ` وانتهت الهدية (${gift} ريال)` : ""}${due > 0 ? ` وانخصم ${due} ريال مقابل هدية صرفتها` : ""}. بالتطبيق الحقيقي نرجعه لنفس الحساب اللي حولت منه.` };
+  const ref = db.withdrawals.length;
+  db.wallet.push({ id: newId("wallet"), owner_type: t, owner_id: id, amount: -amount, kind: "withdraw", note: "سحب", order_id: null, bucket: "cash", ref_id: ref, created_at: now() });
+  if (q.clawback > 0) db.wallet.push({ id: newId("wallet"), owner_type: t, owner_id: id, amount: -q.clawback, kind: "clawback", note: "هدية صرفتها فوق نصيبك", order_id: null, bucket: "cash", ref_id: ref, created_at: now() });
+  if (q.forfeit > 0) walletAdd(t, id, -q.forfeit, "forfeit", "هدية المبلغ المسحوب", null, "gift");
+  return { id: ref, gift_lost: q.forfeit, clawback: q.clawback, gift_left: q.giftAfter,
+    how: `بالتجربة انسحب المبلغ مباشرة${q.forfeit > 0 ? `، وانشالت هدية المبلغ المسحوب (${q.forfeit} ريال)` : ""}${q.clawback > 0 ? `، وانخصم ${q.clawback} ريال مقابل هدية صرفتها فوق نصيبك` : ""}${q.giftAfter > 0 ? `. باقي لك ${q.giftAfter} ريال هدية للطلبات` : ""}. بالتطبيق الحقيقي نرجعه لنفس الحساب اللي حولت منه.` };
 });
 on("POST", "/me/wallet/topup-request", ({ b }) => {
   const uid = needCustomer(), [t, id] = walletOwner(uid);
@@ -725,7 +834,8 @@ on("POST", "/orders", ({ b }) => {
     cancel_reason: "", points_awarded: false, offer_id: null, product_id: null,
     delivery_address: opt !== "pickup" ? maskContacts(String(b.delivery_address).trim()) : "",
     customer_note: maskContacts(String(b.note ?? "").trim()).slice(0, 500),
-    company_id: user.company_id ?? null, approval: "none", tow: !!b.tow, tow_fee: b.tow ? S.tow_fee : 0,
+    company_id: user.company_id ?? null, approval: "none", tow: !!b.tow, tow_trip: b.tow ? b.tow_trip ?? "one_way" : "", tow_truck: b.tow ? b.tow_truck ?? "regular" : "",
+    tow_fee: b.tow ? (S as Any)[towKey(b.tow_truck ?? "regular", b.tow_trip ?? "one_way")] : 0,
     tow_address: b.tow ? maskContacts(String(b.tow_address).trim()) : "" };
   const company = o.company_id ? byId("companies", o.company_id) : null;
   if (company) o.payment_method = "company";
@@ -893,7 +1003,7 @@ on("GET", "/orders/:id/invoice", ({ p }) => {
     if (o.product_id) lines.push({ title: o.title, qty: o.quantity, amount: o.parts_price - px });
     for (const a of addons) lines.push({ title: (a.kind === "parts" ? "قطعة: " : "شغل إضافي: ") + a.title, qty: 1, amount: a.price });
     if (o.delivery_fee) lines.push({ title: "توصيل", qty: 1, amount: o.delivery_fee });
-    if (o.tow_fee) lines.push({ title: "سطحة ذهاب ورجعة", qty: 1, amount: o.tow_fee });
+    if (o.tow_fee) lines.push({ title: `${o.tow_truck === "hydraulic" ? "سطحة هيدروليك" : "سطحة"} ${o.tow_trip === "one_way" ? "روحة" : "روحة ورجعة"}`, qty: 1, amount: o.tow_fee });
     if (o.points_discount) lines.push({ title: "خصم نقاط الولاء", qty: 1, amount: -o.points_discount });
     const taxed = !!pt.vat_number, total = o.total, vat = taxed ? Math.round((total * 15 / 115) * 100) / 100 : 0;
     const when = new Date().toISOString().replace(/\.\d+Z$/, "Z");

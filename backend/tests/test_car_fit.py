@@ -78,3 +78,26 @@ def test_parts_fit_only_leaves_out_parts_with_no_fit(client):
     ids = {p["id"] for p in client.get(f"{V}/products", params={"kind": "parts", "car_brand_id": car["brand_id"],
                                                                      "car_model_id": car["model_id"], "fit_only": True}).json()}
     assert fits in ids and loose not in ids
+
+
+def test_owner_types_the_amps_when_the_size_is_not_confirmed(client):
+    cust = login(client, "0551500004")
+    car_id = _car(client, cust, brand="Kia")
+    fit = next(c for c in client.get(f"{V}/me/cars", headers=cust).json() if c["id"] == car_id)["fit"]
+    assert not fit["battery_confirmed"] and fit["battery_ah"] is None
+    r = client.put(f"{V}/me/cars/{car_id}/battery", headers=cust, json={"battery_ah": 70}).json()
+    assert r["fit"]["battery_ah"] == 70 and r["fit"]["battery_from_owner"]
+    other = login(client, "0551500005")
+    assert client.put(f"{V}/me/cars/{car_id}/battery", headers=other, json={"battery_ah": 60}).status_code == 404
+
+
+def test_catalog_has_the_added_models_and_sourced_tires(client):
+    toyota = next(b for b in client.get(f"{V}/vehicles/brands").json() if b["name_en"] == "Toyota")
+    names = {m["name_en"] for m in client.get(f"{V}/vehicles/models", params={"brand_id": toyota["id"]}).json()}
+    assert {"Camry", "Veloz", "Avanza", "Previa"} <= names
+    with Session(get_engine()) as db:
+        from sqlalchemy import select
+        from app.models import VehicleModel
+        cam = db.scalar(select(VehicleModel).where(VehicleModel.name_en == "Camry"))
+        gens = {(g.year_from, g.year_to): g for g in db.scalars(select(VehicleGeneration).where(VehicleGeneration.model_id == cam.id))}
+        assert (2007, 2011) in gens and "235/45R18" in gens[(2018, 2024)].tire_sizes and gens[(2018, 2024)].tire_source
